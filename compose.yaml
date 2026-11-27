@@ -1,0 +1,47 @@
+name: restaurant-pbl
+
+services:
+  database:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: restaurant_pbl
+      MYSQL_USER: restaurant
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./database:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD, mysqladmin, ping, -h, 127.0.0.1]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build: ./backend
+    environment:
+      DB_HOST: database
+      DB_NAME: restaurant_pbl
+      DB_USER: restaurant
+      DB_PASSWORD: ${DB_PASSWORD}
+      APP_SECRET: ${APP_SECRET:?Set APP_SECRET}
+      DEMO_MODE: ${DEMO_MODE:-1}
+      DEMO_ACCOUNT_PASSWORD: ${DEMO_ACCOUNT_PASSWORD:-table-demo-2026}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+      MODEL_NAME: ${MODEL_NAME:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+    depends_on:
+      database:
+        condition: service_healthy
+    volumes:
+      - ./docs:/opt/docs:ro
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      - backend
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-5178}:80"
+
+volumes:
+  db-data:

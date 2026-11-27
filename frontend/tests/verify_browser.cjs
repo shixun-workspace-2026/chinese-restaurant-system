@@ -1,0 +1,264 @@
+const { chromium } = require(process.env.TEST_PLAYWRIGHT_MODULE || "playwright");
+const assert = require("node:assert/strict");
+const { join } = require("node:path");
+const { mkdirSync } = require("node:fs");
+
+const base=process.env.TEST_WEB_URL || "http://127.0.0.1:5178";
+const folder=process.env.TEST_REPORT_DIR || ".local-run";
+const button=(page,name)=>page.getByRole("button",{name,exact:true});
+
+async function run(){
+  mkdirSync(folder,{recursive:true});
+  const browser=await chromium.launch({executablePath:process.env.TEST_BROWSER_PATH,headless:true});
+  const errors=[];
+  async function page(width,height){
+    const p=await browser.newPage({viewport:{width,height},reducedMotion:"reduce"});
+    p.on("pageerror", e=>errors.push(e.message));
+    return p;
+  }
+  async function login(p,path,name){
+    await p.goto(base+path);
+    await p.getByLabel("账号",{exact:true}).fill(name);
+    await p.getByLabel("密码",{exact:true}).fill(process.env.DEMO_ACCOUNT_PASSWORD || "table-demo-2026");
+    await button(p,"登录").click();
+  }
+  async function signInMember(p){
+    await p.goto(base+"/login");
+    await p.getByLabel("手机号",{exact:true}).fill("13800001101");
+    await p.getByLabel("密码",{exact:true}).fill("001101");
+    await button(p,"登录").click();
+    await p.getByRole("heading",{name:"我的餐单",exact:true}).waitFor();
+  }
+  async function entryReady(p){
+    await p.getByRole("button",{name:/餐单/}).waitFor();
+    assert.equal(await p.getByLabel("本餐码",{exact:true}).count(),0);
+  }
+  async function chat(p,text){
+    await p.getByLabel("输入问题",{exact:true}).fill(text);
+    const [response]=await Promise.all([
+      p.waitForResponse(r=>r.url().endsWith("/guest/assistant/stream") && r.request().method()==="POST"),
+      button(p,"发送").click(),
+    ]);
+    assert.ok(response.ok(),"Assistant request failed");
+    await response.finished();
+  }
+  async function noOverflow(p,width){
+    assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
+  }
+  try {
+    const front=await page(1440,1000);
+    const kitchen=await page(1440,1000);
+    const desktop=await page(1440,1000);
+    const mobile=await page(390,844);
+    const publicData=await (await desktop.request.get(base+"/api/v1/catalog")).json();
+    assert.equal(publicData.dishes.length,51);
+    assert.ok(publicData.dishes.every(d=>!("recipe_id" in d)));
+    await desktop.goto(base);
+    const picker=desktop.locator(".home-slide-button");
+    await picker.last().waitFor();
+    assert.equal(await picker.count(),5);
+    for (let i=0;i<5;i++){
+      await picker.nth(i).click();
+      await desktop.waitForFunction(()=>document.querySelector(".home-hero-visual img")?.naturalWidth>0);
+      assert.equal(await picker.nth(i).getAttribute("aria-pressed"),"true");
+    }
+    await button(desktop,"下一道特色菜").click();
+    assert.equal(await picker.first().getAttribute("aria-pressed"),"true");
+    const cuisines=desktop.getByRole("button",{name:/^[赣川粤湘苏浙鲁闽徽]菜$/,exact:false});
+    assert.equal(await cuisines.count(),9);
+    await button(desktop,"赣菜").click();
+    assert.equal(await desktop.locator(".home-dish-card").count(),5);
+    const featuredLink=await desktop.locator(".home-dish-card").first().getAttribute("href");
+    assert.match(featuredLink,/^\/order\?dish=\d+$/);
+    await button(desktop,"全部").click();
+    await noOverflow(desktop,1440);
+    await desktop.screenshot({path:join(folder,"homepage-desktop.png"),fullPage:true});
+    await mobile.goto(base);
+    await mobile.locator(".home-slide-button").last().waitFor();
+    await noOverflow(mobile,390);
+    await mobile.screenshot({path:join(folder,"homepage-mobile.png")});
+    await desktop.locator(".home-activity").first().click();
+    await desktop.waitForURL("**/order?prompt=*");
+    await desktop.waitForFunction(()=>document.querySelector("textarea")?.value.includes("赣"));
+    assert.equal(await desktop.locator(".site-nav").count(),0);
+    assert.equal(await desktop.locator(".home-hero-visual").count(),0);
+    await desktop.screenshot({path:join(folder,"agent-entry-desktop.png")});
+
+    await signInMember(desktop);
+    await button(desktop,"退出登录").click();
+    await desktop.goto(base+"/order");
+    await desktop.locator(".conversation-head").getByRole("button",{name:"开始点餐",exact:true}).click();
+    await entryReady(desktop);
+    await button(desktop,"绑定手机号").click();
+    await desktop.getByLabel("手机号",{exact:true}).fill("13800001109");
+    await desktop.getByRole("dialog").getByRole("button",{name:"绑定手机号",exact:true}).click();
+    await desktop.getByText("手机号已绑定本餐。",{exact:true}).waitFor();
+
+    await login(front,"/staff","staff");
+    const table=front.locator(".ticket").filter({has:front.getByText("01 桌",{exact:true})});
+    await table.waitFor();
+    await button(table,"打开餐桌").click();
+    await button(table,"餐桌二维码").click();
+    assert.match(await front.getByRole("img",{name:"T01 入桌二维码"}).getAttribute("src"),/^data:image\/png;base64/);
+    const qrLink=await front.getByRole("link",{name:"打开点餐页",exact:true}).getAttribute("href");
+    assert.match(qrLink,/invite=[0-9]+\.[0-9a-f]{64}$/);
+    await button(front,"关闭").click();
+    await login(kitchen,"/kitchen","kitchen");
+
+    await mobile.goto(qrLink);
+    await entryReady(mobile);
+    await chat(desktop,"四人，预算约 200 元，想吃清淡些");
+    const options=desktop.locator(".order-suggestions .dish-card");
+    await options.first().waitFor({timeout:12000});
+    assert.equal(await options.count(),3);
+    await desktop.waitForFunction(()=>[...document.querySelectorAll(".order-suggestions img")].every(x=>x.complete&&x.naturalWidth>0));
+    await chat(desktop,"朋友也想吃香辣，给这桌加上香辣推荐");
+    await desktop.waitForFunction(()=>{
+      const text=document.querySelector(".current-preferences")?.textContent || "";
+      return text.includes("清淡") && text.includes("香辣");
+    });
+    assert.match(await desktop.locator(".conversation-title small").innerText(),/4 人/);
+    const previous=desktop.getByRole("button",{name:/查看这轮菜品/}).first();
+    await previous.click();
+    assert.equal(await desktop.locator(".workspace-dishes").count(),2);
+    assert.equal(await desktop.locator(".workspace-dishes").first().locator(".dish-position").count(),0);
+    await desktop.getByRole("button",{name:/收起这轮菜品/}).first().click();
+    const jump=desktop.getByRole("button",{name:/跳到最新/});
+    if(await jump.isVisible()) await jump.click();
+    await noOverflow(desktop,1440);
+    await desktop.screenshot({path:join(folder,"agent-recommendations.png")});
+    await chat(desktop,"我要吃赣菜");
+    await options.first().waitFor();
+    await desktop.waitForFunction(()=>document.querySelector(".current-preferences")?.textContent.includes("赣菜"));
+    assert.equal(await desktop.locator(".workspace-dishes").count(),1);
+    assert.equal(await options.count(),3);
+    assert.ok((await options.locator(".meta").allTextContents()).every(text=>text.startsWith("赣菜")));
+    const positions=await options.evaluateAll(cards=>cards.map(card=>card.getBoundingClientRect().top));
+    assert.equal(new Set(positions).size,1);
+    await desktop.screenshot({path:join(folder,"gan-recommendations.png")});
+    await chat(desktop,"口味换成香辣");
+    await desktop.waitForFunction(()=>document.querySelector(".current-preferences")?.textContent.includes("香辣"));
+    await chat(desktop,"口味改成清淡，不要辣");
+    await desktop.waitForFunction(()=>document.querySelector(".current-preferences")?.textContent.includes("少辣"));
+    assert.ok((await options.locator(".meta").allTextContents()).every(text=>text.startsWith("赣菜")));
+    await desktop.locator(".current-preferences").click();
+    const preferences=desktop.getByRole("dialog");
+    assert.equal(await preferences.locator(".taste-options button").count(),7);
+    await preferences.getByLabel("少辣优先",{exact:true}).uncheck();
+    const mildTaste=button(preferences,"清淡");
+    const spicyTaste=button(preferences,"香辣");
+    assert.equal(await mildTaste.getAttribute("aria-pressed"),"true");
+    await spicyTaste.click();
+    assert.equal(await mildTaste.getAttribute("aria-pressed"),"true");
+    assert.equal(await spicyTaste.getAttribute("aria-pressed"),"true");
+    await preferences.getByRole("button",{name:"保存偏好",exact:true}).click();
+    await desktop.waitForFunction(()=>{
+      const text=document.querySelector(".current-preferences")?.textContent || "";
+      return text.includes("清淡") && text.includes("香辣");
+    });
+    await options.first().waitFor();
+    await desktop.reload();
+    await options.first().waitFor();
+    await chat(desktop,"西湖醋鱼的采购批次");
+    const source=desktop.locator(".workspace-evidence summary").filter({hasText:"西湖醋鱼"});
+    await source.click();
+    await desktop.getByText(/DEMO-(?:\d{4}|VERIFY-B)/).first().waitFor();
+
+    await noOverflow(mobile,390);
+    await chat(mobile,"我对甲鱼过敏，想吃赣菜");
+    const mobileCards=mobile.locator(".workspace-dishes .dish-card");
+    await mobileCards.first().waitFor();
+    assert.equal(await mobileCards.count(),3);
+    assert.ok((await mobileCards.locator("h3").allTextContents()).every(text=>!text.includes("甲鱼")));
+    const rail=mobile.locator(".workspace-dishes");
+    assert.ok(await rail.evaluate(node=>node.scrollWidth>node.clientWidth));
+    const mobilePositions=await mobileCards.evaluateAll(cards=>cards.map(card=>card.getBoundingClientRect().top));
+    assert.equal(new Set(mobilePositions).size,1);
+    await noOverflow(mobile,390);
+    await mobile.screenshot({path:join(folder,"agent-mobile.png")});
+    const chosen=(await mobileCards.nth(1).locator("h3").innerText()).trim();
+    await chat(mobile,"第二道加两份");
+    const draftEffect=mobile.getByRole("region",{name:"餐单结果"}).last();
+    await draftEffect.getByText(chosen+" × 2",{exact:true}).waitFor();
+    await mobile.getByRole("link",{name:"菜单",exact:true}).click();
+    await mobile.waitForURL(url=>url.pathname==="/menu");
+    await mobile.getByLabel("搜索菜名").fill("麻婆豆腐");
+    await mobile.getByRole("heading",{name:"麻婆豆腐",exact:true}).waitFor();
+    await mobile.getByRole("link",{name:/回点餐助手/}).click();
+    await entryReady(mobile);
+    await chat(mobile,"确认下单");
+    const orderReview=mobile.getByRole("region",{name:"餐单结果"}).last();
+    await orderReview.getByText(chosen+" × 2",{exact:true}).waitFor();
+    const guestPrice=new Intl.DateTimeFormat("en-US",{timeZone:"Asia/Shanghai",weekday:"short"}).format(new Date())==="Tue"
+      ? /周二顾客优惠.*9\s*折/ : /普通顾客.*原价/;
+    await button(orderReview,"查看当前餐单").click();
+    const cart=mobile.getByRole("dialog");
+    await cart.getByText(guestPrice).first().waitFor();
+    await mobile.screenshot({path:join(folder,"guest-discount.png")});
+    await button(cart,"关闭").click();
+    await cart.waitFor({state:"hidden"});
+    assert.equal(await kitchen.getByRole("heading",{name:chosen,exact:false}).count(),0);
+    const start=Date.now();
+    const [order]=await Promise.all([
+      mobile.waitForResponse(response=>response.url().endsWith("/guest/orders") && response.request().method()==="POST"),
+      button(orderReview,"确认下单").click(),
+    ]);
+    assert.equal((await order.json()).status,"CONFIRMED");
+    await kitchen.bringToFront();
+    await kitchen.getByRole("heading",{name:chosen,exact:false}).waitFor({timeout:8000});
+    const delay=Date.now()-start;
+    assert.ok(delay<5000,"Kitchen propagation "+delay);
+    assert.equal(await button(front,"处理旧单并送厨房").count(),0);
+    await chat(mobile,"帮我催菜，催一下"+chosen);
+    await button(mobile,"确认催菜").click();
+    await front.bringToFront();
+    await button(front,"完成").click({timeout:12000});
+    await chat(mobile,"再来一杯无糖乌龙茶");
+    await mobile.getByRole("region",{name:"餐单结果"}).last().getByText("无糖乌龙茶 × 1",{exact:true}).waitFor();
+    await chat(mobile,"确认下单");
+    const [extraOrder]=await Promise.all([
+      mobile.waitForResponse(response=>response.url().endsWith("/guest/orders") && response.request().method()==="POST"),
+      button(mobile.getByRole("region",{name:"餐单结果"}).last(),"确认下单").click(),
+    ]);
+    assert.equal((await extraOrder.json()).status,"CONFIRMED");
+    await kitchen.bringToFront();
+    await kitchen.getByRole("heading",{name:/无糖乌龙茶/}).waitFor({timeout:8000});
+    await front.screenshot({path:join(folder,"staff-desktop.png")});
+    await kitchen.screenshot({path:join(folder,"kitchen-desktop.png")});
+    for(const name of [chosen,"无糖乌龙茶"]){
+      await kitchen.bringToFront();
+      const card=kitchen.locator(".ticket").filter({has:kitchen.getByRole("heading",{name,exact:false})});
+      await button(card,"开始制作").click();
+      await button(card,"制作完成").click();
+      await front.bringToFront();
+      const delivered=button(front.locator(".ticket-item").filter({hasText:name}),"已送达");
+      await delivered.click({timeout:12000});
+      await delivered.waitFor({state:"hidden"});
+    }
+    await chat(mobile,"买单");
+    await button(mobile.getByRole("region",{name:"账单结果"}).last(),"通知前台结账").click();
+    await mobile.getByRole("region",{name:"账单结果"}).getByText(/已通知前台来结账/).last().waitFor();
+    await front.bringToFront();
+    await front.getByText("请求结账",{exact:true}).waitFor({timeout:12000});
+    await front.getByText(guestPrice).first().waitFor();
+    await button(front,"核单关台").click();
+    await front.getByRole("dialog").getByText("本餐应收",{exact:true}).waitFor();
+    await front.screenshot({path:join(folder,"payment-discount.png")});
+    await button(front,"确认已收款并关台").click();
+    await front.getByText(/已记录收款.*已关台/).waitFor();
+    await mobile.getByText(/本餐已结束.*已清除/).waitFor({timeout:12000});
+    assert.equal(await mobile.evaluate(()=>localStorage.getItem("restaurantGuest")),null);
+    await signInMember(desktop);
+    await desktop.getByRole("link",{name:/前往点餐助手/}).click();
+    await desktop.getByRole("dialog").getByRole("button",{name:"开始点餐",exact:true}).click();
+    await entryReady(desktop);
+    await desktop.locator(".rail-rate").filter({hasText:/8\.8\s*折|7\.9\s*折/}).waitFor();
+    await desktop.getByRole("dialog").waitFor({state:"hidden"});
+    await desktop.screenshot({path:join(folder,"member-entry.png")});
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({mobile_width:390,desktop_width:1440,featured_dishes:5,cuisines:9,kitchen_visibility_ms:delay,errors:0}));
+  } finally {
+    await browser.close();
+  }
+}
+run().catch(e=>{console.error(e);process.exitCode=1});
