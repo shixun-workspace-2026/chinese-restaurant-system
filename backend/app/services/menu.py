@@ -1,5 +1,6 @@
-from datetime import date
 import re
+
+from pymysql.err import MySQLError
 
 from app.core.security import fail
 from app.db import all_rows, one
@@ -111,6 +112,39 @@ def evidence_reviews(db):
         JOIN food_flag a ON a.id=f.food_flag_id WHERE r.review_status='VERIFIED'""")}
 
 
+def dish_modifiers(db):
+    try:
+        groups = all_rows(db, """SELECT g.id AS group_id,g.dish_id,g.group_name,g.is_required,g.max_select,
+            o.id AS option_id,o.option_name,o.price_delta_fen,o.is_default
+            FROM dish_modifier_group g
+            JOIN dish_modifier_option o ON o.group_id=g.id
+            ORDER BY g.dish_id,g.display_order,g.id,o.id""")
+    except MySQLError:
+        return {}
+    by_dish = {}
+    group_map = {}
+    for r in groups:
+        d_groups = by_dish.setdefault(r["dish_id"], [])
+        g_obj = group_map.get(r["group_id"])
+        if g_obj is None:
+            g_obj = {
+                "id": r["group_id"],
+                "group_name": r["group_name"],
+                "is_required": bool(r["is_required"]),
+                "max_select": r["max_select"],
+                "options": [],
+            }
+            group_map[r["group_id"]] = g_obj
+            d_groups.append(g_obj)
+        g_obj["options"].append({
+            "id": r["option_id"],
+            "option_name": r["option_name"],
+            "price_delta_fen": int(r["price_delta_fen"]),
+            "is_default": bool(r["is_default"]),
+        })
+    return by_dish
+
+
 def menu_rows(db, day, sid=None, show_all=False):
     stock = all_rows(db, """SELECT d.id,d.dish_code,d.name,c.name AS cuisine,d.menu_category,d.meal_slot,
         d.price_fen,d.serving_unit,d.portion_score,d.is_active,d.image_path,d.image_license,
@@ -130,11 +164,13 @@ def menu_rows(db, day, sid=None, show_all=False):
     for component in recipe_rows:
         main_ingredients.setdefault(component['recipe_id'], []).append(component['name'])
     known = evidence_reviews(db)
+    modifiers_by_dish = dish_modifiers(db)
     flags = food_restrictions(db, sid) if sid else []
     reference_flags = reference_allergens(db,refs) if any(r["exclusion_kind"]=="ALLERGY" for r in flags) else {}
     for row in stock:
         row["tastes"] = tags_by_dish.get(row["id"], [])
         row["taste_groups"] = named_groups(row["tastes"])
+        row["modifier_groups"] = modifiers_by_dish.get(row["id"], [])
         row["issue"] = item_issue(row, 1)
         row["diet_matches"] = diet_matches(row["recipe_id"], flags, known)
         row["allergy_matches"] = allergy_matches(row["recipe_id"], flags, known, reference_flags.get(row["id"],()))

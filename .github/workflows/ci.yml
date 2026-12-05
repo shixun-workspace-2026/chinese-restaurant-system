@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:unit
+      - run: npm run build
+
+  backend-and-integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: restaurant_pbl
+          MYSQL_USER: restaurant
+          MYSQL_PASSWORD: ci_db_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pci_root_password"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+      DB_NAME: restaurant_pbl
+      DB_USER: restaurant
+      DB_PASSWORD: ci_db_password
+      APP_SECRET: ci-integration-secret-at-least-32-chars
+      DEMO_MODE: "1"
+      DEMO_ACCOUNT_PASSWORD: table-demo-2026
+      PYTHONPATH: ${{ github.workspace }}/backend
+      TEST_BASE_URL: http://127.0.0.1:18091/api/v1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install -r backend/requirements.txt ruff
+          ruff check backend/app backend/tests
+      - name: Initialize MySQL schema
+        run: |
+          for f in database/*.sql; do
+            mysql -h 127.0.0.1 -u restaurant -pci_db_password restaurant_pbl < "$f"
+          done
+      - name: Run unit & solver checks
+        working-directory: backend
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
+          python tests/verify_recommendation.py
+      - name: Bootstrap & run full API/Agent/Eval verification
+        working-directory: backend
+        run: |
+          python -m app.bootstrap
+          python -m uvicorn app.main:app --host 127.0.0.1 --port 18091 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:18091/api/v1/health && break
+            sleep 1
+          done
+          python tests/verify_flow.py
+          python tests/verify_agent_meal.py
+          python tests/eval_agent_scenarios.py
+          python tests/eval_human_variability.py

@@ -6,7 +6,6 @@ from app.demo_scenario import prepare
 from app.schemas.contracts import JoinTable
 from app.services import entry, orders, staff
 
-
 if not os.environ.get("DB_NAME", "").startswith("restaurant_pbl_check_"):
     raise SystemExit("Point DB_NAME at a fresh restaurant_pbl_check_* database.")
 

@@ -1,0 +1,23 @@
+[project]
+name = "chinese-restaurant-system-backend"
+version = "1.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "PyMySQL[rsa]>=1.1,<2",
+    "ortools>=9.11,<10",
+    "cryptography>=44,<51",
+]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

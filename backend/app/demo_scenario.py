@@ -11,8 +11,15 @@ from app.db import all_rows, business_day, one, transaction
 from app.schemas.contracts import DraftInput, JoinTable, Submit, VisitSettings
 from app.services import entry, menu, orders
 
-
 GUEST_TABLE = ("DEMO-GUEST", "演示空桌")
+EXTRA_GUEST_TABLES = (
+    ("DEMO-G2", "雅座二桌"),
+    ("DEMO-G3", "雅座三桌"),
+    ("DEMO-G4", "竹影包厢"),
+    ("DEMO-G5", "兰亭雅座"),
+    ("DEMO-G6", "荷风靠窗"),
+)
+HIST_TABLE = ("DEMO-G6", "荷风靠窗")
 SCENARIOS = (
     ("DEMO-FLOOR", "演示传菜与服务", 4, (
         ("GAN-03", "QUEUED"),
@@ -98,6 +105,41 @@ def prepare():
         if not {"STAFF", "KITCHEN"} <= actors.keys():
             raise ValueError("演示前厅和后厨账号需要可用")
         guest_table = demo_table(db, *GUEST_TABLE)
+        for code, name in EXTRA_GUEST_TABLES:
+            demo_table(db, code, name)
+        hist_table = demo_table(db, *HIST_TABLE)
+        member = one(db, "SELECT id FROM app_account WHERE username='member' AND role='MEMBER'")
+        if member:
+            mid = member["id"]
+            if not one(db, "SELECT account_id FROM member_settings WHERE account_id=%s", (mid,)):
+                db.execute("INSERT INTO member_settings(account_id,preferences_allowed_at) VALUES (%s,CURRENT_TIMESTAMP(3))", (mid,))
+                db.execute("""INSERT IGNORE INTO member_taste(account_id,taste_id)
+                    SELECT %s,id FROM taste_tag WHERE name IN ('清淡','咸鲜')""", (mid,))
+            if not one(db, "SELECT id FROM meal_session WHERE member_id=%s AND closed_at IS NOT NULL LIMIT 1", (mid,)):
+                day = business_day()
+                db.execute("""INSERT INTO meal_session(table_id,business_date,guest_count,opened_by,member_id,opened_at,closed_at)
+                    VALUES (%s,%s,2,%s,%s,DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 25 HOUR),DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 24 HOUR))""",
+                    (hist_table["id"], day, actors["STAFF"], mid))
+                hist_sid = db.lastrowid
+                db.execute("""INSERT INTO order_batch(session_id,status,request_id,request_digest,submitted_at,decided_by,decided_at)
+                    VALUES (%s,'CONFIRMED',%s,UNHEX(SHA2('demo-hist',256)),DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 DAY),
+                    %s,DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 DAY))""", (hist_sid, "demo-hist-" + str(hist_sid), actors["STAFF"]))
+                hist_batch = db.lastrowid
+                for idx, code in enumerate(("YUE-01", "YUE-03"), 1):
+                    d = one(db, "SELECT id,name,serving_unit,price_fen FROM dish WHERE dish_code=%s", (code,))
+                    if d:
+                        db.execute("""INSERT INTO order_item(batch_id,line_no,dish_id,dish_name_snapshot,
+                            serving_unit_snapshot,price_fen_snapshot,quantity,kitchen_state)
+                            VALUES (%s,%s,%s,%s,%s,%s,1,'SERVED')""",
+                            (hist_batch, idx, d["id"], d["name"], d["serving_unit"], d["price_fen"]))
+                bill_row = one(db, "SELECT COALESCE(SUM(price_fen_snapshot*quantity),0) AS sub FROM order_item WHERE batch_id=%s", (hist_batch,))
+                sub = int(bill_row["sub"])
+                from app.services.billing import bill_summary
+                summary = bill_summary({"member_id": mid, "business_date": day}, sub)
+                db.execute("""INSERT INTO meal_payment(session_id,subtotal_fen,discount_fen,payable_fen,rate_percent,discount_kind,collected_by)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                    (hist_sid, summary["subtotal_fen"], summary["discount_fen"], summary["payable_fen"],
+                     summary["rate_percent"], summary["discount_kind"], actors["STAFF"]))
         result = []
         for table_code, display_name, people, dishes, needs_water in SCENARIOS:
             table = demo_table(db, table_code, display_name)
@@ -122,6 +164,40 @@ def prepare():
             "后厨": "/kitchen",
             "现有演示餐次": result,
         }
+
+
+def reset_demo():
+    if os.environ.get("DEMO_MODE") != "1":
+        raise SystemExit("请在演示库启用 DEMO_MODE=1 后运行。")
+    bootstrap()
+    today = business_day()
+    with transaction() as db:
+        staff_acc = one(db, "SELECT id FROM app_account WHERE username='staff' AND role='STAFF'")
+        staff_id = staff_acc["id"] if staff_acc else None
+        active = all_rows(db, "SELECT id,opened_at FROM meal_session WHERE active_table_id IS NOT NULL FOR UPDATE")
+        for s in active:
+            sid = s["id"]
+            db.execute("DELETE FROM meal_food_exclusion WHERE session_id=%s", (sid,))
+            db.execute("DELETE FROM meal_taste WHERE session_id=%s", (sid,))
+            db.execute("""DELETE i FROM order_item i JOIN order_batch b ON b.id=i.batch_id
+                WHERE b.session_id=%s AND b.status='DRAFT'""", (sid,))
+            db.execute("DELETE FROM order_batch WHERE session_id=%s AND status='DRAFT'", (sid,))
+            db.execute("""UPDATE order_item i JOIN order_batch b ON b.id=i.batch_id
+                SET i.kitchen_state='CANCELLED',i.resolution_reason='演示场景重置',
+                i.state_version=i.state_version+1,i.state_changed_at=CURRENT_TIMESTAMP(3)
+                WHERE b.session_id=%s AND b.status='CONFIRMED'
+                AND i.kitchen_state NOT IN ('SERVED','CANCELLED','ABORTED')""", (sid,))
+            db.execute("""UPDATE service_request SET status='CANCELLED',resolution_reason='演示场景重置',
+                handled_by=%s,handled_at=CURRENT_TIMESTAMP(3) WHERE session_id=%s AND status='PENDING'""", (staff_id, sid))
+            db.execute("DELETE t FROM assistant_turn t JOIN session_guest g ON g.id=t.guest_id WHERE g.session_id=%s", (sid,))
+            db.execute("UPDATE session_guest SET revoked_at=CURRENT_TIMESTAMP(3) WHERE session_id=%s AND revoked_at IS NULL", (sid,))
+            db.execute("""UPDATE meal_session SET closed_at=GREATEST(CURRENT_TIMESTAMP(3), opened_at),
+                bill_version=bill_version+1,guest_phone=NULL,budget_fen=NULL,dining_context=NULL,
+                preferred_cuisine=NULL,avoid_spicy=FALSE WHERE id=%s""", (sid,))
+        db.execute("""UPDATE daily_stock s JOIN dish d ON d.id=s.dish_id
+            SET s.available_qty=IF(d.dish_code='ZHE-01',1,12),s.is_listed=1,s.version_no=s.version_no+1
+            WHERE s.business_date=%s""", (today,))
+    return prepare()
 
 
 if __name__ == "__main__":

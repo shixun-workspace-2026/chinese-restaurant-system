@@ -1,4 +1,5 @@
 from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -13,6 +14,21 @@ class PhoneInput(BaseModel):
 
 class MemberLogin(PhoneInput):
     password: str = Field(min_length=1,max_length=128)
+
+
+class MemberRegister(PhoneInput):
+    password: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_password(self):
+        if self.password is not None and self.password != "" and len(self.password) < 6:
+            raise ValueError("密码至少需要 6 位")
+        return self
+
+
+class MemberPasswordChange(BaseModel):
+    old_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
 
 
 class OpenTable(BaseModel):
@@ -52,6 +68,16 @@ class VisitSettings(BaseModel):
 class Line(BaseModel):
     dish_id: int = Field(gt=0)
     quantity: int = Field(ge=1, le=20)
+    note: str = Field(default="", max_length=120)
+    acknowledge_conflicts: bool = False
+    modifier_option_ids: list[int] = Field(default_factory=list, max_length=8)
+
+
+class AgentConfigUpdate(BaseModel):
+    base_url: str = Field(default="", max_length=240)
+    model_name: str = Field(default="", max_length=120)
+    api_key: str | None = Field(default=None, max_length=256)
+    keep_existing_key: bool = True
 
 
 class DraftInput(BaseModel):

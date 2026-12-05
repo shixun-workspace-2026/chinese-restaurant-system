@@ -1,214 +1,517 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import SignIn from '../../components/SignIn.vue'
+import { useRoute } from 'vue-router'
 import QRCode from 'qrcode'
-import { api, ApiError, errorText, money } from '../../api/client'
-import type { Dish, Flag, Item, VisitState } from '../../types/restaurant'
+import { api, ApiError, errorText, money, openAuthorizedEventSource } from '../../api/client'
+import SignIn from '../../components/SignIn.vue'
+import StaffAiConfigPanel from '../../components/staff/StaffAiConfigPanel.vue'
+import StaffDialogs, { type ActionPromptData, type CheckoutModalData } from '../../components/staff/StaffDialogs.vue'
+import StaffSettlementsPanel from '../../components/staff/StaffSettlementsPanel.vue'
+import StaffStockPanel from '../../components/staff/StaffStockPanel.vue'
+import { useCatalogStore } from '../../stores/catalog'
+import type { AgentConfigStatus, AgentTestResult, Dish, Flag, Item, SettlementsResponse, VisitState } from '../../types/restaurant'
 import { discountName, discountRate, labels } from '../../types/restaurant'
 import '../../styles/ops.css'
 
-interface Table { table_code:string; display_name:string; session_id:number|null; guest_count:number|null; pending_orders:number; pending_requests:number; invite?:string|null }
-interface Audit { event_code:string; object_kind:string; object_id:number; actor:string|null; happened_at:string }
-interface Checkout { visitId:number; version:number; tableName:string; payable:number }
-const token=ref(localStorage.getItem('restaurantStaff')||'')
-const tables=ref<Table[]>([])
-const state=ref<(VisitState & {audit:Audit[]})|null>(null)
-const selected=ref<number|null>(null)
-const notice=ref('')
-const busy=ref(false)
-const people=ref(4)
-const section=ref<'floor'|'stock'>('floor')
-const stock=ref<Dish[]>([])
-const flags=ref<Flag[]>([])
-const search=ref('')
-const changed=ref<Dish|null>(null)
-const stockForm=ref({quantity:0,price:0,listed:true})
-const recipe=ref({ingredients:'',sauces:'',stocks:'',summary:'',reference:'',contains:[] as string[],checked:[] as string[],controlled:[] as string[]})
-const lot=ref({ingredient:'',code:'',origin:'',label:''})
-const showAudit=ref(false)
-const qr=ref<{tableCode:string;sessionId:number;url:string;image:string}|null>(null)
-const qrFeedback=ref('')
-const checkout=ref<Checkout|null>(null)
-const checkoutFeedback=ref('')
-const checkoutDialog=ref<HTMLDialogElement|null>(null)
-let timer: ReturnType<typeof setInterval>|undefined
-const shownStock=computed(()=>stock.value.filter(x=>x.name.includes(search.value)||x.dish_code.includes(search.value)))
-const diningCount=computed(()=>tables.value.filter(t=>t.session_id!==null).length)
-const pendingServices=computed(()=>tables.value.reduce((sum,t)=>sum+t.pending_requests,0))
-const pendingForTable=computed(()=>state.value?.requests.filter(r=>r.status==='PENDING').length ?? 0)
+interface Table {
+  table_code: string
+  display_name: string
+  session_id: number | null
+  guest_count: number | null
+  is_member?: number | boolean
+  phone_bound?: number | boolean
+  pending_orders: number
+  pending_requests: number
+  pending_checkout?: number
+  invite?: string | null
+}
+interface Audit { event_code: string; object_kind: string; object_id: number; actor: string | null; happened_at: string }
 
-function staffApi<T>(path:string, method='GET', body?:unknown) {return api<T>('/staff'+path,{token:token.value,method,body})}
+const token = ref(localStorage.getItem('restaurantStaff') || '')
+const tables = ref<Table[]>([])
+const state = ref<(VisitState & { audit: Audit[] }) | null>(null)
+const selected = ref<number | null>(null)
+const notice = ref('')
+const busy = ref(false)
+const people = ref(4)
+const section = ref<'floor' | 'stock' | 'settlements' | 'ai'>('floor')
+const isDemo = ref(false)
+const catalogStore = useCatalogStore()
+const DEFAULT_DEEPSEEK_BASE = 'https://api.deepseek.com/v1'
+const DEFAULT_DEEPSEEK_MODEL = 'deepseek-chat'
+const route = useRoute()
+const aiStatus = ref<AgentConfigStatus | null>(null)
+const aiForm = ref({ base_url: DEFAULT_DEEPSEEK_BASE, model_name: DEFAULT_DEEPSEEK_MODEL, api_key: '', keep_existing_key: true })
+const aiTestResult = ref<AgentTestResult | null>(null)
+const aiPanelRef = ref<InstanceType<typeof StaffAiConfigPanel> | null>(null)
+const dialogsRef = ref<InstanceType<typeof StaffDialogs> | null>(null)
+const settlementData = ref<SettlementsResponse | null>(null)
+const stock = ref<Dish[]>([])
+const flags = ref<Flag[]>([])
+const search = ref('')
+const stockCategory = ref('')
+const stockFilter = ref<'all' | 'low' | 'unverified'>('all')
+const changed = ref<Dish | null>(null)
+const stockForm = ref({ quantity: 0, price: 0, listed: true })
+const recipe = ref({ ingredients: '', sauces: '', stocks: '', summary: '', reference: '', contains: [] as string[], checked: [] as string[], controlled: [] as string[] })
+const lot = ref({ ingredient: '', code: '', origin: '', label: '' })
+const showAudit = ref(false)
+const qr = ref<{ tableCode: string; sessionId: number; url: string; image: string } | null>(null)
+const qrFeedback = ref('')
+const checkout = ref<CheckoutModalData | null>(null)
+const checkoutFeedback = ref('')
+const actionPrompt = ref<ActionPromptData | null>(null)
+let pendingPromptAction: ((reason: string) => Promise<void>) | null = null
+let timer: ReturnType<typeof setInterval> | undefined
+let staffStream: EventSource | null = null
+let streamForToken = ''
+
+const isLocalOrigin = computed(() => ['127.0.0.1', 'localhost'].includes(location.hostname))
+const stockCategories = computed(() => [...new Set(stock.value.map((x) => x.menu_category))])
+const shownStock = computed(() =>
+  stock.value.filter(
+    (x) =>
+      (!search.value || x.name.includes(search.value) || x.dish_code.includes(search.value)) &&
+      (!stockCategory.value || x.menu_category === stockCategory.value) &&
+      (stockFilter.value === 'all' || (stockFilter.value === 'low' ? x.available_qty < 5 : !x.verified_recipe))
+  )
+)
+const diningCount = computed(() => tables.value.filter((t) => t.session_id !== null).length)
+const pendingServices = computed(() => tables.value.reduce((sum, t) => sum + t.pending_requests, 0))
+const pendingForTable = computed(() => state.value?.requests.filter((r) => r.status === 'PENDING').length ?? 0)
+const selectedInviteUrl = computed(() => {
+  const row = tables.value.find((t) => t.session_id && t.session_id === selected.value)
+  return row?.invite ? tableLink(row.table_code, row.invite) : ''
+})
+
+function staffApi<T>(path: string, method = 'GET', body?: unknown) {
+  return api<T>('/staff' + path, { token: token.value, method, body })
+}
+function stopStaffStream() {
+  staffStream?.close()
+  staffStream = null
+  streamForToken = ''
+}
+async function connectStaffStream() {
+  const current = token.value
+  if (!current || typeof EventSource === 'undefined') return
+  if (staffStream && streamForToken === current) return
+  stopStaffStream()
+  streamForToken = current
+  try {
+    const source = await openAuthorizedEventSource('STAFF', '/staff/events', current)
+    if (token.value !== current || streamForToken !== current) {
+      source.close()
+      return
+    }
+    source.addEventListener('sync', () => {
+      if (token.value !== current || busy.value) return
+      if (section.value === 'floor') refresh().catch(() => {})
+      else if (section.value === 'settlements') void Promise.all([refreshTablesOnly(), loadSettlements()]).catch(() => {})
+      else void refreshTablesOnly().catch(() => {})
+    })
+    staffStream = source
+  } catch {
+    if (streamForToken === current) streamForToken = ''
+  }
+}
+async function refreshTablesOnly() {
+  tables.value = await staffApi<Table[]>('/tables')
+}
 async function refresh() {
-  tables.value=await staffApi<Table[]>('/tables')
-  if(qr.value && !tables.value.some(t=>t.session_id===qr.value?.sessionId)) qr.value=null
-  if(selected.value && tables.value.some(t=>t.session_id===selected.value)) state.value=await staffApi<VisitState & {audit:Audit[]}>('/visits/'+selected.value)
-  else {selected.value=null;state.value=null}
+  await refreshTablesOnly()
+  if (qr.value && !tables.value.some((t) => t.session_id === qr.value?.sessionId)) qr.value = null
+  if (selected.value && tables.value.some((t) => t.session_id === selected.value)) state.value = await staffApi<VisitState & { audit: Audit[] }>('/visits/' + selected.value)
+  else {
+    selected.value = null
+    state.value = null
+  }
+  void connectStaffStream()
 }
-async function run(f:()=>Promise<void>) {
-  if(busy.value) return
-  busy.value=true
-  notice.value=''
-  try {await f()} catch(e) {
-    notice.value=errorText(e)
-    if(e instanceof ApiError && e.status===401) signOut()
-    else if(e instanceof ApiError && e.status===409) await refresh().catch(()=>{})
-  } finally {busy.value=false}
+async function loadSettlements() {
+  settlementData.value = await staffApi<SettlementsResponse>('/settlements')
 }
-async function signIn(value:string) {
-  token.value=value
-  localStorage.setItem('restaurantStaff',value)
+async function openSettlements() {
+  section.value = 'settlements'
+  await run(loadSettlements)
+}
+async function openAiConfig() {
+  section.value = 'ai'
+  aiTestResult.value = null
+  await run(async () => {
+    const status = await staffApi<AgentConfigStatus>('/agent-config')
+    aiStatus.value = status
+    aiForm.value = {
+      base_url: status.base_url || DEFAULT_DEEPSEEK_BASE,
+      model_name: status.model_name || DEFAULT_DEEPSEEK_MODEL,
+      api_key: '',
+      keep_existing_key: status.has_api_key,
+    }
+  })
+  if (!aiStatus.value?.has_api_key) {
+    await nextTick()
+    aiPanelRef.value?.focusApiKey()
+  }
+}
+function applyAiPreset(preset: 'deepseek' | 'openai' | 'ollama') {
+  if (preset === 'deepseek') {
+    aiForm.value.base_url = DEFAULT_DEEPSEEK_BASE
+    aiForm.value.model_name = DEFAULT_DEEPSEEK_MODEL
+  } else if (preset === 'openai') {
+    aiForm.value.base_url = 'https://api.openai.com/v1'
+    aiForm.value.model_name = 'gpt-4o-mini'
+  } else {
+    aiForm.value.base_url = 'http://127.0.0.1:11434/v1'
+    aiForm.value.model_name = 'qwen2.5:7b'
+  }
+  aiTestResult.value = null
+}
+async function persistAiConfig(successNotice?: string) {
+  aiStatus.value = await staffApi<AgentConfigStatus>('/agent-config', 'PUT', aiForm.value)
+  aiForm.value.api_key = ''
+  aiForm.value.keep_existing_key = aiStatus.value.has_api_key
+  await catalogStore.load(true)
+  notice.value = successNotice || (aiStatus.value.configured ? `已切换至外部大模型 ${aiStatus.value.model_name}` : '已切换回本地智能点餐引擎')
+}
+async function testAiConnection() {
+  aiTestResult.value = null
+  await run(async () => {
+    aiTestResult.value = await staffApi<AgentTestResult>('/agent-config/test', 'POST', aiForm.value)
+  })
+}
+async function saveAiConfig() {
+  await run(() => persistAiConfig())
+}
+async function verifyAndSaveAiConfig() {
+  const base = aiForm.value.base_url.trim().toLowerCase()
+  const isLocalHttp = base.startsWith('http://127.0.0.1') || base.startsWith('http://localhost')
+  if (!aiForm.value.api_key && !aiForm.value.keep_existing_key && !isLocalHttp) {
+    notice.value = '请先输入 API Key'
+    await nextTick()
+    aiPanelRef.value?.focusApiKey()
+    return
+  }
+  aiTestResult.value = null
+  await run(async () => {
+    const result = await staffApi<AgentTestResult>('/agent-config/test', 'POST', aiForm.value)
+    aiTestResult.value = result
+    if (!result.ok) {
+      notice.value = '模型连通测试未通过，请检查 API Key 或网络后再试'
+      return
+    }
+    await persistAiConfig(`✓ 已验证连通并启用外部大模型 ${result.model_name}`)
+  })
+}
+async function disableAiConfig() {
+  aiForm.value = { base_url: '', model_name: '', api_key: '', keep_existing_key: false }
+  await run(() => persistAiConfig())
+  aiForm.value.base_url = DEFAULT_DEEPSEEK_BASE
+  aiForm.value.model_name = DEFAULT_DEEPSEEK_MODEL
+}
+async function openInitialSection() {
+  if (!token.value) return
+  const target = typeof route.query.section === 'string' ? route.query.section : ''
+  if (target === 'ai') await openAiConfig()
+  else if (target === 'stock') await openStock()
+  else if (target === 'settlements') await openSettlements()
+}
+async function askWithModal(meta: ActionPromptData, handler: (reason: string) => Promise<void>) {
+  if (busy.value) return
+  actionPrompt.value = meta
+  pendingPromptAction = handler
+  await nextTick()
+  dialogsRef.value?.showActionPromptModal()
+}
+async function executePromptAction(reason: string) {
+  const fn = pendingPromptAction
+  dialogsRef.value?.closeActionPromptModal()
+  actionPrompt.value = null
+  pendingPromptAction = null
+  if (fn) await fn(reason)
+}
+function clearPromptAction() {
+  actionPrompt.value = null
+  pendingPromptAction = null
+}
+function resetDemoScene() {
+  void askWithModal(
+    {
+      title: '恢复演示标准场景',
+      description: '确认将演示餐桌恢复为初始标准状态？当前演示桌台未结账会话将一并清理（已保存的大模型配置会保留）。',
+      requireReason: false,
+      confirmLabel: '确认重置',
+    },
+    async () => {
+      await run(async () => {
+        await staffApi('/demo/reset', 'POST')
+        selected.value = null
+        state.value = null
+        qr.value = null
+        await refresh()
+        if (section.value === 'settlements') await loadSettlements()
+        if (section.value === 'stock') await loadStock()
+        notice.value = '演示场景已恢复为初始标准状态。'
+      })
+    }
+  )
+}
+async function run(f: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = true
+  notice.value = ''
+  try {
+    await f()
+  } catch (e) {
+    notice.value = errorText(e)
+    if (e instanceof ApiError && e.status === 401) signOut()
+    else if (e instanceof ApiError && e.status === 409) await refresh().catch(() => {})
+  } finally {
+    busy.value = false
+  }
+}
+async function signIn(value: string) {
+  token.value = value
+  localStorage.setItem('restaurantStaff', value)
   await run(refresh)
+  await openInitialSection()
 }
 function signOut() {
-  if(token.value) void api('/auth/logout',{method:'POST',token:token.value}).catch(()=>{})
-  token.value=''
+  stopStaffStream()
+  if (token.value) void api('/auth/logout', { method: 'POST', token: token.value }).catch(() => {})
+  token.value = ''
   localStorage.removeItem('restaurantStaff')
-  tables.value=[]
-  state.value=null
-  selected.value=null
-  changed.value=null
-  qr.value=null
-  checkoutDialog.value?.close()
-  checkout.value=null
-  section.value='floor'
+  tables.value = []
+  state.value = null
+  settlementData.value = null
+  selected.value = null
+  changed.value = null
+  qr.value = null
+  dialogsRef.value?.closeCheckoutModal()
+  dialogsRef.value?.closeActionPromptModal()
+  checkout.value = null
+  clearPromptAction()
+  section.value = 'floor'
 }
-async function select(t:Table) {
-  await run(async()=>{
-    selected.value=t.session_id
-    if(selected.value) await refresh()
-    else state.value=null
+async function select(t: Table) {
+  await run(async () => {
+    selected.value = t.session_id
+    if (selected.value) await refresh()
+    else state.value = null
   })
 }
-async function open(t:Table) {
-  await run(async()=>{
-    const r=await staffApi<{table_code:string;invite:string;session_id:number}>('/tables/'+t.table_code+'/open','POST',{guest_count:Number(people.value)})
-    selected.value=r.session_id
+async function open(t: Table) {
+  await run(async () => {
+    const r = await staffApi<{ table_code: string; invite: string; session_id: number }>('/tables/' + t.table_code + '/open', 'POST', { guest_count: Number(people.value) })
+    selected.value = r.session_id
     await refresh()
-    notice.value=t.display_name+'已开台，可出示入桌二维码。'
+    notice.value = t.display_name + '已开台，可出示入桌二维码。'
   })
 }
-async function confirm(id:number) {
-  await run(async()=>{await staffApi('/orders/'+id+'/confirm','POST');await refresh();notice.value='已确认，后厨收到任务'})
+async function confirm(id: number) {
+  await run(async () => {
+    await staffApi('/orders/' + id + '/confirm', 'POST')
+    await refresh()
+    notice.value = '已确认，后厨收到任务'
+  })
 }
-async function updateItem(i:Item, action:'serve'|'cancel'|'abort') {
-  const reason=action==='serve'?'':window.prompt(action==='cancel'?'填写撤销原因':'填写终止出品原因')
-  if(reason===null)return
-  await run(async()=>{await staffApi('/items/'+i.id+'/'+action,'POST',{expected_version:i.state_version,reason});await refresh()})
+async function updateItem(i: Item, action: 'serve' | 'cancel' | 'abort') {
+  if (action === 'serve') {
+    await run(async () => {
+      await staffApi('/items/' + i.id + '/serve', 'POST', { expected_version: i.state_version, reason: '' })
+      await refresh()
+    })
+    return
+  }
+  await askWithModal(
+    {
+      title: action === 'cancel' ? `撤销「${i.name}」` : `终止出品「${i.name}」`,
+      description: action === 'cancel' ? '菜品尚在待制作队列，撤销后当日库存将自动回补。' : '将通知本桌与后厨停止该菜品当前制作或传菜。',
+      requireReason: true,
+      confirmLabel: action === 'cancel' ? '确认撤销' : '确认终止',
+      placeholder: action === 'cancel' ? '例如：顾客改换其他菜品' : '例如：原料临时短缺或顾客退菜',
+    },
+    async (reason) => {
+      await run(async () => {
+        await staffApi('/items/' + i.id + '/' + action, 'POST', { expected_version: i.state_version, reason })
+        await refresh()
+      })
+    }
+  )
 }
-async function updateService(id:number, action:'done'|'cancel') {
-  const reason=action==='done'?'':window.prompt('填写取消原因')
-  if(reason===null)return
-  await run(async()=>{await staffApi('/services/'+id+'/'+action,'POST',{expected_version:1,reason});await refresh()})
+async function updateService(id: number, action: 'done' | 'cancel') {
+  if (action === 'done') {
+    await run(async () => {
+      await staffApi('/services/' + id + '/done', 'POST', { expected_version: 1, reason: '' })
+      await refresh()
+    })
+    return
+  }
+  await askWithModal(
+    {
+      title: '取消该桌边服务请求',
+      description: '取消原因将记录到本餐状态并同步至顾客端。',
+      requireReason: true,
+      confirmLabel: '确认取消',
+      placeholder: '例如：现场暂缺或顾客已口头取消',
+    },
+    async (reason) => {
+      await run(async () => {
+        await staffApi('/services/' + id + '/cancel', 'POST', { expected_version: 1, reason })
+        await refresh()
+      })
+    }
+  )
 }
 async function openCheckout() {
-  if(!state.value || busy.value || checkoutDialog.value?.open)return
-  const {visit,bill}=state.value
-  checkout.value={visitId:visit.id,version:visit.bill_version,tableName:visit.display_name,payable:bill.payable_fen}
-  checkoutFeedback.value=''
+  if (!state.value || busy.value || dialogsRef.value?.isCheckoutOpen()) return
+  const { visit, bill, batches } = state.value
+  const items = batches
+    .filter((b) => b.status === 'CONFIRMED')
+    .flatMap((b) => b.items)
+    .filter((i) => !['CANCELLED', 'ABORTED'].includes(i.kitchen_state))
+    .map((i) => ({ name: i.name, quantity: i.quantity, price_fen: i.price_fen }))
+  checkout.value = {
+    visitId: visit.id,
+    version: visit.bill_version,
+    tableName: visit.display_name,
+    payable: bill.payable_fen,
+    subtotal: bill.subtotal_fen,
+    discount: bill.discount_fen,
+    discountLabel: discountName[bill.discount_kind],
+    discountRateLabel: discountRate(bill),
+    items,
+  }
+  checkoutFeedback.value = ''
   await nextTick()
-  checkoutDialog.value?.showModal()
+  dialogsRef.value?.showCheckoutModal()
 }
 async function settle() {
-  const quote=checkout.value
-  if(!quote || busy.value)return
-  checkoutFeedback.value=''
-  await run(async()=>{
+  const quote = checkout.value
+  if (!quote || busy.value) return
+  checkoutFeedback.value = ''
+  await run(async () => {
     try {
-      await staffApi('/visits/'+quote.visitId+'/close','POST',{
-        expected_version:quote.version,reason:'',payment_confirmed:quote.payable>0,
+      await staffApi('/visits/' + quote.visitId + '/close', 'POST', {
+        expected_version: quote.version,
+        reason: '',
+        payment_confirmed: quote.payable > 0,
       })
-    } catch(e) {
-      if(e instanceof ApiError && (e.status===401 || e.status===409))checkoutDialog.value?.close()
-      else checkoutFeedback.value=errorText(e)
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 401 || e.status === 409)) dialogsRef.value?.closeCheckoutModal()
+      else checkoutFeedback.value = errorText(e)
       throw e
     }
-    checkoutDialog.value?.close()
-    state.value=null
-    selected.value=null
+    dialogsRef.value?.closeCheckoutModal()
+    state.value = null
+    selected.value = null
     await refresh()
-    notice.value=quote.payable>0 ? '已记录收款 '+money(quote.payable)+'，本桌已关台。' : '已关台。'
+    notice.value = quote.payable > 0 ? '已记录收款 ' + money(quote.payable) + '，本桌已关台。' : '已关台。'
   })
 }
 async function loadStock() {
-  const res=await staffApi<{dishes:Dish[];flags:Flag[]}>('/stock')
-  stock.value=res.dishes
-  flags.value=res.flags
+  const res = await staffApi<{ dishes: Dish[]; flags: Flag[] }>('/stock')
+  stock.value = res.dishes
+  flags.value = res.flags
 }
 async function openStock() {
-  section.value='stock'
+  section.value = 'stock'
   await run(loadStock)
 }
-function edit(d:Dish) {
-  changed.value=d
-  stockForm.value={quantity:d.available_qty,price:d.price_fen/100,listed:Boolean(d.is_listed)}
-  recipe.value={ingredients:'',sauces:'',stocks:'',summary:'',reference:'',contains:[],checked:[],controlled:[]}
-  lot.value={ingredient:'',code:'',origin:'',label:''}
+function edit(d: Dish) {
+  changed.value = d
+  stockForm.value = { quantity: d.available_qty, price: d.price_fen / 100, listed: Boolean(d.is_listed) }
+  recipe.value = { ingredients: '', sauces: '', stocks: '', summary: '', reference: '', contains: [], checked: [], controlled: [] }
+  lot.value = { ingredient: '', code: '', origin: '', label: '' }
 }
 async function saveStock() {
-  await run(async()=>{
-    if(!changed.value) return
-    await staffApi('/stock/'+changed.value.id,'PUT',{
-      available_qty:Number(stockForm.value.quantity),price_fen:Math.round(Number(stockForm.value.price)*100),
-      is_listed:stockForm.value.listed,version_no:changed.value.version_no
+  await run(async () => {
+    if (!changed.value) return
+    await staffApi('/stock/' + changed.value.id, 'PUT', {
+      available_qty: Number(stockForm.value.quantity),
+      price_fen: Math.round(Number(stockForm.value.price) * 100),
+      is_listed: stockForm.value.listed,
+      version_no: changed.value.version_no,
     })
-    const id=changed.value.id
+    const id = changed.value.id
     await loadStock()
-    changed.value=stock.value.find(d=>d.id===id)||null
-    notice.value='营业日供餐已更新'
+    changed.value = stock.value.find((d) => d.id === id) || null
+    notice.value = '营业日供餐已更新'
   })
 }
 async function saveRecipe() {
-  await run(async()=>{
-    if(!changed.value)return
-    await staffApi('/stock/'+changed.value.id+'/recipe','POST',{
-      ingredients:recipe.value.ingredients.split(/[、,，\n]+/).map(s=>s.trim()).filter(Boolean),
-      sauces:recipe.value.sauces.split(/[、,，]+/).map(s=>s.trim()).filter(Boolean),stocks:recipe.value.stocks.split(/[、,，]+/).map(s=>s.trim()).filter(Boolean),
-      public_summary:recipe.value.summary,evidence_ref:recipe.value.reference,flags:recipe.value.contains,
-      checked_flags:recipe.value.checked,controlled_flags:recipe.value.controlled.filter(f=>recipe.value.checked.includes(f)&&!recipe.value.contains.includes(f)),
+  await run(async () => {
+    if (!changed.value) return
+    await staffApi('/stock/' + changed.value.id + '/recipe', 'POST', {
+      ingredients: recipe.value.ingredients.split(/[、,，\n]+/).map((s) => s.trim()).filter(Boolean),
+      sauces: recipe.value.sauces.split(/[、,，]+/).map((s) => s.trim()).filter(Boolean),
+      stocks: recipe.value.stocks.split(/[、,，]+/).map((s) => s.trim()).filter(Boolean),
+      public_summary: recipe.value.summary,
+      evidence_ref: recipe.value.reference,
+      flags: recipe.value.contains,
+      checked_flags: recipe.value.checked,
+      controlled_flags: recipe.value.controlled.filter((f) => recipe.value.checked.includes(f) && !recipe.value.contains.includes(f)),
     })
-    const id=changed.value.id
+    const id = changed.value.id
     await loadStock()
-    changed.value=stock.value.find(d=>d.id===id)||null
-    notice.value='已绑定今日供餐的新核验配方'
+    changed.value = stock.value.find((d) => d.id === id) || null
+    notice.value = '已绑定今日供餐的新核验配方'
   })
 }
 async function saveLot() {
-  await run(async()=>{
-    if(!changed.value)return
-    await staffApi('/stock/'+changed.value.id+'/lots','POST',{
-      ingredient:lot.value.ingredient,lot_code:lot.value.code,origin_label:lot.value.origin,public_label:lot.value.label,
+  await run(async () => {
+    if (!changed.value) return
+    await staffApi('/stock/' + changed.value.id + '/lots', 'POST', {
+      ingredient: lot.value.ingredient,
+      lot_code: lot.value.code,
+      origin_label: lot.value.origin,
+      public_label: lot.value.label,
     })
-    const id=changed.value.id
+    const id = changed.value.id
     await loadStock()
-    changed.value=stock.value.find(d=>d.id===id)||null
-    notice.value='供餐批次已绑定，历史订单保留原记录'
+    changed.value = stock.value.find((d) => d.id === id) || null
+    notice.value = '供餐批次已绑定，历史订单保留原记录'
   })
 }
-function tableLink(tableCode:string,invite:string) {
-  const url=new URL('/order',location.origin)
-  url.searchParams.set('table',tableCode)
-  url.searchParams.set('invite',invite)
+function tableLink(tableCode: string, invite: string) {
+  const url = new URL('/order', location.origin)
+  url.searchParams.set('table', tableCode)
+  url.searchParams.set('invite', invite)
   return url.href
 }
-async function showQr(t:Table) {
-  const {table_code:tableCode,session_id:sessionId,invite}=t
-  if(!sessionId || !invite)return
-  await run(async()=>{
-    const url=tableLink(tableCode,invite)
-    qrFeedback.value=''
-    qr.value={tableCode,sessionId,url,image:await QRCode.toDataURL(url,{width:320,margin:2})}
+async function showQr(t: Table) {
+  const { table_code: tableCode, session_id: sessionId, invite } = t
+  if (!sessionId || !invite) return
+  await run(async () => {
+    const url = tableLink(tableCode, invite)
+    qrFeedback.value = ''
+    qr.value = { tableCode, sessionId, url, image: await QRCode.toDataURL(url, { width: 320, margin: 2 }) }
   })
 }
 async function copyLink() {
-  if(!qr.value)return
-  try { await navigator.clipboard.writeText(qr.value.url); qrFeedback.value='已复制点餐链接。' }
-  catch { qrFeedback.value='请右键点餐链接并选择复制。' }
+  if (!qr.value) return
+  try {
+    await navigator.clipboard.writeText(qr.value.url)
+    qrFeedback.value = '已复制点餐链接。'
+  } catch {
+    qrFeedback.value = '请右键点餐链接并选择复制。'
+  }
 }
-onMounted(async()=>{
-  if(token.value) await run(refresh)
-  timer=setInterval(()=>{if(token.value&&!busy.value&&section.value==='floor') refresh().catch(()=>{})},3000)
+onMounted(async () => {
+  void api<{ demo?: boolean }>('/catalog').then((res) => { isDemo.value = Boolean(res.demo) }).catch(() => {})
+  if (token.value) {
+    await run(refresh)
+    await openInitialSection()
+  }
+  timer = setInterval(() => {
+    if (!token.value || busy.value) return
+    if (section.value === 'floor') refresh().catch(() => {})
+    else if (section.value === 'settlements') void loadSettlements().catch(() => {})
+  }, 12000)
 })
-onUnmounted(()=>clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  stopStaffStream()
+})
 </script>
 
 <template>
@@ -219,9 +522,15 @@ onUnmounted(()=>clearInterval(timer))
         <h1>前厅工作台</h1>
         <p v-if="token" class="ops-subhead">开台、桌边服务与核单</p>
       </div>
-      <div v-if="token" class="ops-header-actions">
-        <span v-if="state" class="ops-date">{{ state.visit.business_date }}</span>
-        <button type="button" class="ops-ghost" @click="signOut">退出</button>
+      <div class="ops-header-actions">
+        <nav class="ops-nav-links" aria-label="三端切换">
+          <RouterLink to="/">首页</RouterLink>
+          <RouterLink to="/order">顾客点餐</RouterLink>
+          <RouterLink to="/kitchen">后厨看板</RouterLink>
+        </nav>
+        <span v-if="token && state" class="ops-date">{{ state.visit.business_date }}</span>
+        <button v-if="token && isDemo" type="button" class="ops-ghost" :disabled="busy" @click="resetDemoScene">重置演示场景</button>
+        <button v-if="token" type="button" class="ops-ghost" @click="signOut">退出</button>
       </div>
     </header>
 
@@ -234,6 +543,8 @@ onUnmounted(()=>clearInterval(timer))
         <nav class="ops-switch" aria-label="前厅功能">
           <button :aria-pressed="section==='floor'" @click="section='floor';run(refresh)">餐桌与服务</button>
           <button :aria-pressed="section==='stock'" @click="openStock">菜单与供餐</button>
+          <button :aria-pressed="section==='settlements'" @click="openSettlements">营收账单</button>
+          <button :aria-pressed="section==='ai'" @click="openAiConfig">AI 引擎配置</button>
         </nav>
         <dl class="ops-metrics" aria-label="堂食概况">
           <div><dt>用餐中</dt><dd>{{ diningCount }}</dd></div>
@@ -255,7 +566,10 @@ onUnmounted(()=>clearInterval(timer))
                 <span class="ops-state" :class="{'ops-state-live':t.session_id}">{{ t.session_id ? t.guest_count+' 人用餐中' : '空桌' }}</span>
               </div>
               <div v-if="t.session_id" class="ops-table-meta">
+                <span v-if="t.is_member" class="ops-member-chip">会员</span>
+                <span v-else-if="t.phone_bound">已绑手机</span>
                 <span v-if="t.pending_orders">待确认 {{ t.pending_orders }}</span>
+                <span v-if="t.pending_checkout" class="ops-warn-text">待结账</span>
                 <span :class="{'ops-warn-text':t.pending_requests}">桌边待办 {{ t.pending_requests }}</span>
               </div>
               <div class="ops-table-actions">
@@ -272,7 +586,13 @@ onUnmounted(()=>clearInterval(timer))
         </section>
         <section v-else class="ops-panel ops-receipt" aria-label="当前餐单">
           <header class="ops-panel-head ops-receipt-head">
-            <div><p class="ops-caption">{{ state.visit.guest_count }} 人用餐</p><h2>{{ state.visit.display_name }} 餐单</h2></div>
+            <div>
+              <p class="ops-caption">
+                {{ state.visit.guest_count }} 人用餐 · {{ state.visit.is_member ? '会员桌' : (state.visit.phone_bound ? '普通顾客（已绑手机）' : '普通顾客') }}
+                <template v-if="state.visit.dining_context"> · {{ state.visit.dining_context }}</template>
+              </p>
+              <h2>{{ state.visit.display_name }} 餐单</h2>
+            </div>
             <div class="ops-total"><span>本餐应收</span><strong>{{ money(state.bill.payable_fen) }}</strong></div>
           </header>
           <dl class="ops-bill" aria-label="折扣账单">
@@ -280,6 +600,16 @@ onUnmounted(()=>clearInterval(timer))
             <div><dt>{{ discountName[state.bill.discount_kind] }}</dt><dd>{{ discountRate(state.bill) }}</dd></div>
             <div><dt>本餐优惠</dt><dd>{{ money(state.bill.discount_fen) }}</dd></div>
           </dl>
+          <div v-if="state.visit.taste_groups?.length || state.visit.preferred_cuisine || state.visit.avoid_spicy" class="diet-strip ops-diet">
+            <b>桌边口味</b>
+            <span v-if="state.visit.preferred_cuisine">{{ state.visit.preferred_cuisine }}</span>
+            <span v-if="state.visit.avoid_spicy">少辣优先</span>
+            <span v-for="taste in state.visit.taste_groups" :key="taste">{{ taste }}</span>
+          </div>
+          <div v-if="state.draft.items.length" class="diet-strip ops-diet ops-draft-preview">
+            <b>顾客选菜中（未送厨草稿）</b>
+            <span>{{ state.draft.items.map(i=>`${i.name} × ${i.quantity}`).join('、') }}</span>
+          </div>
           <div v-if="state.diet_notes?.length" class="diet-strip ops-diet">
             <b>本桌饮食备注</b>
             <span v-for="note in state.diet_notes" :key="note.name">{{ note.exclusion_kind==='ALLERGY'?'过敏':'忌口' }} · {{ note.name }}</span>
@@ -327,6 +657,7 @@ onUnmounted(()=>clearInterval(timer))
             </section>
           </div>
           <footer class="ops-receipt-actions">
+            <a v-if="selectedInviteUrl" :href="selectedInviteUrl" target="_blank" rel="noopener noreferrer" class="secondary">打开该桌点餐页 ↗</a>
             <button class="secondary" :aria-expanded="showAudit" @click="showAudit=!showAudit">审计记录</button>
             <button class="primary" :disabled="busy" @click="openCheckout">核单关台</button>
           </footer>
@@ -339,90 +670,59 @@ onUnmounted(()=>clearInterval(timer))
         </section>
       </div>
 
-      <div v-else class="ops-columns ops-supply">
-        <aside class="ops-panel ops-stockboard">
-          <div class="ops-panel-head"><h2>当日供餐</h2><span>{{ shownStock.length }} 道</span></div>
-          <input v-model="search" aria-label="搜索供餐菜品" placeholder="查找菜名或编码">
-          <div v-if="shownStock.length" class="stock-list">
-            <button v-for="d in shownStock" :key="d.id" class="stock-row" :aria-pressed="changed?.id===d.id" @click="edit(d)">
-              <span class="ops-stock-name"><b>{{ d.name }}</b><small>{{ d.dish_code }}</small></span>
-              <span class="ops-stock-qty">{{ money(d.price_fen) }} · {{ d.is_listed ? '余 '+d.available_qty : '已下架' }}</span>
-            </button>
-          </div>
-          <p v-else class="ops-empty">未找到匹配的菜品。</p>
-        </aside>
-        <section v-if="changed" class="ops-panel ops-editor" aria-label="菜品供餐设置">
-          <div class="ops-panel-head"><h2>{{ changed.name }}</h2><span class="ops-state" :class="{'ops-state-live':changed.is_listed}">{{ changed.is_listed ? '当日上架' : '已下架' }}</span></div>
-          <form class="ops-edit-form" @submit.prevent="saveStock">
-            <div class="ops-form-grid">
-              <label>售价（元）<input v-model="stockForm.price" type="number" min="0.01" step="0.01" required></label>
-              <label>余量<input v-model="stockForm.quantity" type="number" min="0" required></label>
-              <label class="inline ops-checkbox"><input v-model="stockForm.listed" type="checkbox">当日上架</label>
-            </div>
-            <button class="primary small" :disabled="busy">保存售价与余量</button>
-          </form>
-          <details class="ops-disclosure">
-            <summary>登记供餐批次</summary>
-            <form class="ops-edit-form" @submit.prevent="saveLot">
-              <div class="ops-form-grid">
-                <label>食材<input v-model="lot.ingredient" required></label><label>批次号<input v-model="lot.code" required></label>
-                <label>产地<input v-model="lot.origin" required></label><label>可公开备注<input v-model="lot.label"></label>
-              </div>
-              <button class="primary small" :disabled="busy">确认并绑定批次</button>
-            </form>
-          </details>
-          <details class="ops-disclosure">
-            <summary>记录配方核验</summary>
-            <form class="ops-edit-form" @submit.prevent="saveRecipe">
-              <div class="ops-form-grid">
-                <label>主料（顿号分隔）<input v-model="recipe.ingredients" required></label>
-                <label>酱料（顿号分隔）<input v-model="recipe.sauces"></label>
-                <label>汤底（顿号分隔）<input v-model="recipe.stocks"></label>
-                <label>可公开摘要<input v-model="recipe.summary" required></label>
-                <label>核验证明编号<input v-model="recipe.reference" required></label>
-              </div>
-              <fieldset class="ops-flag-group">
-                <legend>配方含有</legend>
-                <div class="checks"><label v-for="f in flags" :key="f.code"><input v-model="recipe.contains" type="checkbox" :value="f.code">{{ f.name }}</label></div>
-              </fieldset>
-              <fieldset class="ops-flag-group">
-                <legend>配方未列入</legend>
-                <div class="checks"><label v-for="f in flags.filter(a=>!recipe.contains.includes(a.code))" :key="f.code"><input v-model="recipe.checked" type="checkbox" :value="f.code">{{ f.name }}</label></div>
-              </fieldset>
-              <fieldset v-if="recipe.checked.length" class="ops-flag-group">
-                <legend>接触受控</legend>
-                <div class="checks"><label v-for="f in flags.filter(a=>recipe.checked.includes(a.code)&&!recipe.contains.includes(a.code))" :key="f.code"><input v-model="recipe.controlled" type="checkbox" :value="f.code">{{ f.name }}</label></div>
-              </fieldset>
-              <button class="primary small" :disabled="busy">提交核验版本</button>
-            </form>
-          </details>
-        </section>
-        <section v-else class="ops-panel ops-empty-desktop">
-          <h2>供餐设置</h2><p>选择一道菜，管理售价、余量、配方和进货批次。</p>
-        </section>
-      </div>
-      <dialog v-if="qr" open class="modal" aria-labelledby="ops-qr-title" @keydown.esc="qr=null">
-        <div class="panel ops-qr">
-          <div class="row between"><h2 id="ops-qr-title">{{ qr.tableCode }} 入桌二维码</h2><button class="secondary small" @click="qr=null">关闭</button></div>
-          <img class="table-qr" :src="qr.image" :alt="qr.tableCode + ' 入桌二维码'" width="210" height="210">
-          <p>顾客扫描二维码即可进入这桌点餐。</p>
-          <div class="ops-qr-actions"><a :href="qr.url" target="_blank" rel="noopener noreferrer">打开点餐页</a><button class="secondary small" @click="copyLink">复制入口</button></div>
-          <p v-if="qrFeedback" role="status">{{ qrFeedback }}</p>
-        </div>
-      </dialog>
-      <dialog ref="checkoutDialog" class="ops-checkout-dialog" aria-labelledby="ops-checkout-title" @close="checkout=null">
-        <div v-if="checkout" class="ops-checkout-content">
-          <h2 id="ops-checkout-title">{{ checkout.tableName }} · 结账</h2>
-          <div class="ops-checkout-value"><span>本餐应收</span><strong>{{ money(checkout.payable) }}</strong></div>
-          <p v-if="checkout.payable>0">请在现场收到这笔款项后确认关台。</p>
-          <p v-else>本餐应收为零，可以直接关台。</p>
-          <p v-if="checkoutFeedback" class="notice" role="alert">{{ checkoutFeedback }}</p>
-          <div class="ops-checkout-actions">
-            <button class="secondary" :disabled="busy" autofocus @click="checkoutDialog?.close()">取消</button>
-            <button class="primary" :disabled="busy" @click="settle">{{ checkout.payable>0 ? '确认已收款并关台' : '确认关台' }}</button>
-          </div>
-        </div>
-      </dialog>
+      <StaffStockPanel
+        v-else-if="section==='stock'"
+        v-model:search="search"
+        v-model:stock-category="stockCategory"
+        v-model:stock-filter="stockFilter"
+        v-model:stock-form="stockForm"
+        v-model:recipe="recipe"
+        v-model:lot="lot"
+        :shown-stock="shownStock"
+        :stock-categories="stockCategories"
+        :changed="changed"
+        :flags="flags"
+        :busy="busy"
+        @edit="edit"
+        @save-stock="saveStock"
+        @save-lot="saveLot"
+        @save-recipe="saveRecipe"
+      />
+
+      <StaffSettlementsPanel v-else-if="section==='settlements'" :settlement-data="settlementData" />
+
+      <StaffAiConfigPanel
+        v-else-if="section==='ai'"
+        ref="aiPanelRef"
+        v-model="aiForm"
+        :ai-status="aiStatus"
+        :ai-test-result="aiTestResult"
+        :busy="busy"
+        :is-demo="isDemo"
+        :default-model="DEFAULT_DEEPSEEK_MODEL"
+        @apply-preset="applyAiPreset"
+        @verify-and-save="verifyAndSaveAiConfig"
+        @test-connection="testAiConnection"
+        @save-config="saveAiConfig"
+        @disable-config="disableAiConfig"
+      />
+
+      <StaffDialogs
+        ref="dialogsRef"
+        :qr="qr"
+        :qr-feedback="qrFeedback"
+        :is-local-origin="isLocalOrigin"
+        :checkout="checkout"
+        :checkout-feedback="checkoutFeedback"
+        :action-prompt="actionPrompt"
+        :busy="busy"
+        @close-qr="qr=null"
+        @copy-link="copyLink"
+        @close-checkout="checkout=null"
+        @settle="settle"
+        @close-action-prompt="clearPromptAction"
+        @submit-action-prompt="executePromptAction"
+      />
     </template>
   </div>
 </template>

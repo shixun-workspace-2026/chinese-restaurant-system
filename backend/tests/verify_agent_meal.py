@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-
 BASE_URL = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:18091/api/v1")
 PASSWORD = os.environ.get("DEMO_ACCOUNT_PASSWORD", "table-demo-2026")
 
@@ -194,8 +193,86 @@ def verify():
     assert fresh["visit"]["id"] != visit_id and not fresh["visit"]["taste_ids"]
     assert not fresh["visit"]["exclusions"] and fresh["visit"]["preferred_cuisine"] is None
     assert not api("/guest/assistant", token=new_guest) and not fresh["draft"]["items"]
+
+    # Verify negative spicy phrasing, mid-draft multi-taste recommendation, tag removal, preference undo, and service cancel.
+    mild_only = plan(new_guest, "我不喜欢吃辣，想吃清淡的")
+    assert set(mild_only["taste_coverage"]["requested"]) == {"清淡"}, mild_only["taste_coverage"]
+    assert state(new_guest)["visit"]["avoid_spicy"] is True
+    effect(ask(new_guest, "第一道来一份"), "edit_draft")
+    mid_mixed = plan(new_guest, "中途又有朋友来说想吃香辣的，加上辣的标签推荐")
+    assert set(mid_mixed["taste_coverage"]["requested"]) == {"清淡", "香辣"}, mid_mixed["taste_coverage"]
+    assert set(mid_mixed["taste_coverage"]["picked"]) == {"清淡", "香辣"}, mid_mixed["taste_coverage"]
+    swapped_mixed = plan(new_guest, "按同样条件换一批")
+    assert set(swapped_mixed["taste_coverage"]["picked"]) >= {"清淡", "香辣"}, swapped_mixed["taste_coverage"]
+    removed_spicy = plan(new_guest, "去掉香辣")
+    assert set(removed_spicy["taste_coverage"]["requested"]) == {"清淡"}, removed_spicy["taste_coverage"]
+    restored_pref = plan(new_guest, "撤销刚才的口味")
+    assert set(restored_pref["taste_coverage"]["requested"]) == {"清淡", "香辣"}, restored_pref["taste_coverage"]
+    ask(new_guest, "清空草稿")
+    assert not state(new_guest)["draft"]["items"]
+    ask(new_guest, "白切鸡来两份")
+    assert any(item["quantity"] == 2 for item in state(new_guest)["draft"]["items"])
+    ask(new_guest, "白切鸡不要了")
+    assert not state(new_guest)["draft"]["items"]
+    ask(new_guest, "撤销刚才的操作")
+    assert any(item["quantity"] == 2 for item in state(new_guest)["draft"]["items"])
+    ask(new_guest, "清空草稿")
+    staples = effect(ask(new_guest, "今天有哪些主食？"), "search_menu")
+    assert staples and all(item["menu_category"] == "STAPLE" for item in staples), staples
+    ask(new_guest, "麻婆豆腐和五常丝苗米饭各来两份")
+    combo_quantities = {row["name"]: row["quantity"] for row in state(new_guest)["draft"]["items"]}
+    assert combo_quantities.get("麻婆豆腐") == 2 and combo_quantities.get("五常丝苗米饭") == 2, combo_quantities
+    ask(new_guest, "清空草稿")
+    ask(new_guest, "我对花生过敏，先来点清淡的")
+    assert {"code": "PEANUT", "kind": "ALLERGY"} in state(new_guest)["visit"]["exclusions"]
+    ask(new_guest, "其实花生可以吃，取消花生过敏")
+    assert not any(ex["code"] == "PEANUT" for ex in state(new_guest)["visit"]["exclusions"])
+    ask(new_guest, "改成 2 个人用餐")
+    assert state(new_guest)["visit"]["guest_count"] == 2
+    ask(new_guest, "撤销刚才的偏好")
+    assert state(new_guest)["visit"]["guest_count"] == 4
+    faq = ask(new_guest, "今天怎么打折？")
+    assert "8.8" in faq["text"] and "7.9" in faq["text"], faq
+    # V2: Q&A-first + multi-cuisine mix + remind-and-recommend + ack draft note
+    ask(new_guest, "我想吃赣菜")
+    compare = ask(new_guest, "宫保鸡丁和白切鸡有什么区别，对比看看")
+    compared_names = {d["name"] for d in (compare.get("result") or []) if isinstance(d, dict)}
+    assert "宫保鸡丁" in compared_names and "白切鸡" in compared_names, compare
+    mixed_cuisines = ask(new_guest, "我想川菜和粤菜混搭搭配一桌")
+    mc_cuisines = {d["cuisine"] for d in (mixed_cuisines.get("result", {}).get("options") or [])}
+    assert len(mc_cuisines) >= 2, (mc_cuisines, mixed_cuisines)
+    allergy_qa = ask(new_guest, "我对海鲜过敏，但朋友想看看龙井虾仁还能点吗，提醒我后照常推荐")
+    assert "提醒" in allergy_qa["text"] and allergy_qa.get("result"), allergy_qa
+    ask(new_guest, "我确认知晓提醒，照常点一份龙井虾仁，备注分开盛放")
+    shrimp_line = next((i for i in state(new_guest)["draft"]["items"] if "虾" in i["name"]), None)
+    assert shrimp_line and shrimp_line.get("conflict_acknowledged") and "分开盛放" in (shrimp_line.get("preparation_note") or ""), shrimp_line
+    ask(new_guest, "清空草稿")
+    # V3: Qwen-style compound ordering with per-dish prep notes + unified checkout ledger
+    combo_review = ask(new_guest, "麻婆豆腐两份少油微辣和无糖乌龙茶一杯热饮，帮我核对下单")
+    combo_draft = state(new_guest)["draft"]["items"]
+    notes_by_name = {i["name"]: i.get("preparation_note") or "" for i in combo_draft}
+    assert "少油" in notes_by_name.get("麻婆豆腐", "") and "热饮" in notes_by_name.get("无糖乌龙茶", ""), notes_by_name
+    rev = effect(combo_review, "review_order")
+    assert rev["can_submit"] and any(i["name"] == "麻婆豆腐" and i["quantity"] == 2 for i in rev["items"]), rev
+    d_info = state(new_guest)["draft"]
+    confirmed = api("/guest/orders", "POST", token=new_guest, data={
+        "draft_id": d_info["id"], "draft_version": d_info["draft_version"], "request_id": uuid4().hex,
+    })
+    assert confirmed["status"] == "CONFIRMED", confirmed
+    settle = effect(ask(new_guest, "统一结算"), "review_checkout")
+    assert settle["batches"] and settle["items"] and settle["bill"]["payable_fen"] > 0, settle
+    for k_item in api("/kitchen/queue", token=kitchen):
+        item_id, ver = k_item["order_item_id"], k_item["state_version"]
+        for action in ("cook", "ready"):
+            ver = api(f"/kitchen/items/{item_id}/{action}", "POST", token=kitchen, data={"expected_version": ver})["state_version"]
+        api(f"/staff/items/{item_id}/serve", "POST", token=staff, data={"expected_version": ver})
+    assert effect(ask(new_guest, "统一结算"), "review_checkout")["can_checkout"]
+    svc = api("/guest/services", "POST", token=new_guest, data={"request_kind": "WATER"})
+    api(f"/guest/services/{svc['id']}/cancel", "POST", token=new_guest)
+    assert not state(new_guest)["requests"]
+    fresh = state(new_guest)
     api(f"/staff/visits/{fresh['visit']['id']}/close", "POST", token=staff,
-        data={"expected_version": fresh["visit"]["bill_version"]})
+        data={"expected_version": fresh["visit"]["bill_version"], "payment_confirmed": True})
     print("Agent meal passed: mixed preferences, history, ordinal retry/undo, allergy, review, service, kitchen, checkout.")
 
 

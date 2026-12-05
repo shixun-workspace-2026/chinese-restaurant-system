@@ -7,6 +7,9 @@
   --ops-muted: #66695e;
   --accent: #9f3d21;
   --accent-dark: #793019;
+  width: min(1440px, 100%);
+  margin: 0 auto;
+  padding: clamp(14px, 2.5vw, 28px) clamp(14px, 3vw, 44px) 48px;
   display: grid;
   gap: 18px;
   color: var(--ops-charcoal);
@@ -38,7 +41,19 @@
 .ops-header .ops-caption { color: #d9dfce; margin-bottom: 5px; }
 .ops-header h1 { font: 800 clamp(1.9rem, 4.5vw, 3.45rem)/1.05 "Songti SC", "Noto Serif CJK SC", SimSun, serif; }
 .ops-subhead { color: #d8ddd0; font-size: .91rem; margin-top: 12px; }
-.ops-header-actions { display: flex; gap: 14px; align-items: center; }
+.ops-header-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.ops-nav-links { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ops-nav-links a {
+  padding: 6px 11px; border-radius: 8px; border: 1px solid #f0e6ce33; color: #ece6d7;
+  text-decoration: none; font-size: .8rem; font-weight: 600; white-space: nowrap;
+}
+.ops-nav-links a:hover { background: #f7f5ef22; color: #fff; }
+.ops-member-chip { padding: 1px 6px; border-radius: 999px; background: #f4e6c7; color: #67471e; font-weight: 700; }
+.ops-draft-preview { background: #fbf5e7; border-color: #e6d5b2; }
+.ops-remind-badge {
+  padding: 2px 7px; border-radius: 999px; background: #fde6d8; color: #9a3719;
+  border: 1px solid #f2bca0; font-weight: 750;
+}
 .ops-date { color: #dce1d4; font-size: .85rem; white-space: nowrap; }
 .ops-ghost { padding: 7px 13px; border: 1px solid #eef3e44d; color: #fff; background: transparent; border-radius: 8px; white-space: nowrap; }
 .ops-ghost:hover { background: #f7f5ef26; }
@@ -117,7 +132,27 @@
 .ops-bill div { display: grid; gap: 3px; }
 .ops-bill dt { color: var(--ops-muted); font-size: .75rem; }
 .ops-bill dd { margin: 0; color: var(--ops-charcoal); font-size: .95rem; font-weight: 730; font-variant-numeric: tabular-nums; }
-.ops-diet { margin: 14px clamp(14px, 2vw, 22px) 0; }
+.ops-diet {
+  margin: 14px clamp(14px, 2vw, 22px) 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 9px 14px;
+  border: 1px solid #eadcc0;
+  border-radius: 11px;
+  background: #fdf8ed;
+  font-size: .82rem;
+}
+.ops-diet b { color: #5b4523; margin-right: 4px; white-space: nowrap; }
+.ops-diet span {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid #e5d6b8;
+  color: #484234;
+  font-size: .76rem;
+}
 .ops-receipt-body { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(170px, 1fr); gap: 16px; padding: clamp(14px, 2vw, 22px); }
 .ops-batches, .ops-service-board { display: grid; gap: 8px; align-content: start; min-width: 0; }
 .ops-minor-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -187,11 +222,27 @@
 .ops-lane[data-stage="READY"] .ops-lane-count { background: #e3ebd9; color: #364829; }
 .ops-lane-list { display: grid; gap: 8px; }
 .ops-kitchen-ticket { display: grid; gap: 8px; background: #fff; padding: 12px; border-radius: 9px; box-shadow: 0 1px 2px #1719140e; }
+.ops-ticket-reminded { border: 1px solid #eab18f; background: #fffaf5; box-shadow: 0 2px 10px #b84c2818; }
+.ops-stock-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ops-stock-filters button { border: 1px solid var(--ops-line); border-radius: 999px; background: var(--ops-ivory); color: var(--ops-muted); padding: 4px 10px; font-size: .77rem; font-weight: 650; }
+.ops-stock-filters button[aria-pressed="true"] { background: var(--ops-olive); border-color: var(--ops-olive); color: #fff; }
+.ops-settlements { display: grid; gap: 16px; }
+.ops-settlement-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.ops-summary-tile { background: #fff; border: 1px solid var(--ops-line); border-radius: 14px; padding: 14px 16px; display: grid; gap: 4px; }
+.ops-summary-tile span { color: var(--ops-muted); font-size: .78rem; }
+.ops-summary-tile strong { font-size: 1.35rem; color: var(--ops-charcoal); font-variant-numeric: tabular-nums; }
+.ops-settlement-list { display: grid; gap: 10px; }
+.ops-settlement-card { background: #fff; border: 1px solid var(--ops-line); border-radius: 13px; padding: 14px 16px; display: grid; gap: 8px; }
+.ops-receipt-lines { display: grid; gap: 4px; max-height: 180px; overflow: auto; border-top: 1px dashed var(--ops-line); border-bottom: 1px dashed var(--ops-line); padding: 8px 0; font-size: .82rem; }
 .ops-kitchen-ticket h3 { font-size: 1.05rem; }
 .ops-kitchen-ticket h3 span { white-space: nowrap; }
 .ops-kitchen-ticket .primary { margin: 0; }
 .ops-table-tag { font-size: .77rem; color: #35462b; background: #e9efdf; padding: 3px 8px; border-radius: 5px; white-space: nowrap; }
-.ops-kitchen-timing { display: flex; gap: 4px 8px; flex-wrap: wrap; justify-content: flex-end; font-size: .74rem; color: var(--ops-muted); }
+.ops-station-tag { font-size: .72rem; color: #544632; background: #f3ede0; padding: 2px 7px; border-radius: 5px; white-space: nowrap; }
+.ops-sla-badge { font-size: .72rem; padding: 1px 6px; border-radius: 999px; background: #edf2e6; color: #3d4d30; font-variant-numeric: tabular-nums; }
+.ops-sla-warn { background: #fdf0db; color: #8c5319; font-weight: 700; }
+.ops-sla-danger { background: #fbe1db; color: #9c2d19; font-weight: 750; }
+.ops-kitchen-timing { display: flex; gap: 4px 8px; flex-wrap: wrap; justify-content: flex-end; font-size: .74rem; color: var(--ops-muted); align-items: center; }
 .ops-prep-note { font-size: .82rem; color: #783813; background: #fbefe4; border-radius: 6px; padding: 7px; }
 .ops-kitchen-ticket .ops-cooking-action { background: var(--ops-olive); border-color: var(--ops-olive); }
 .ops-kitchen-ticket .ops-cooking-action:hover:not(:disabled) { background: #3d4d30; }
@@ -201,6 +252,7 @@
 }
 @media (max-width: 760px) {
   .ops-columns, .ops-supply { grid-template-columns: minmax(0,1fr); }
+  .ops-settlement-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .ops-table-list { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .ops-lanes { grid-template-columns: minmax(0,1fr); }
   .ops-lane { min-height: auto; }

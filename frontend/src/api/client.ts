@@ -20,3 +20,15 @@ export function errorText(error: unknown) {
 }
 
 export const money = (value: number) => '¥' + (value / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+
+export async function openAuthorizedEventSource(
+  kind: 'GUEST' | 'STAFF' | 'KITCHEN',
+  streamPath: string,
+  token: string,
+): Promise<EventSource> {
+  const { ticket } = await api<{ ticket: string }>('/auth/sse-ticket?kind=' + encodeURIComponent(kind), {
+    method: 'POST',
+    token,
+  })
+  return new EventSource('/api/v1' + streamPath + '?ticket=' + encodeURIComponent(ticket))
+}

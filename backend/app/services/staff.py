@@ -1,22 +1,47 @@
-from pymysql.err import IntegrityError
 
 from app.core.security import fail
 from app.db import all_rows, one
-from app.services.menu import flag_ids, visit
-from app.services.orders import audit, batch_items, visit_state
+from app.services.menu import flag_ids
+from app.services.orders import audit
 
 
 def staff_tables(db):
     rows = all_rows(db, """SELECT t.table_code,t.display_name,s.id AS session_id,s.guest_count,
+        (s.member_id IS NOT NULL) AS is_member, (s.guest_phone IS NOT NULL) AS phone_bound,
         COALESCE((SELECT COUNT(*) FROM order_batch b WHERE b.session_id=s.id AND b.status='SUBMITTED'),0) AS pending_orders,
-        COALESCE((SELECT COUNT(*) FROM service_request r WHERE r.session_id=s.id AND r.status='PENDING'),0) AS pending_requests
+        COALESCE((SELECT COUNT(*) FROM service_request r WHERE r.session_id=s.id AND r.status='PENDING'),0) AS pending_requests,
+        COALESCE((SELECT COUNT(*) FROM service_request r WHERE r.session_id=s.id AND r.request_kind='CHECKOUT' AND r.status='PENDING'),0) AS pending_checkout
         FROM dining_table t LEFT JOIN meal_session s ON s.active_table_id=t.id WHERE t.is_active ORDER BY t.table_code""")
     return rows
 
 
+STATION_BY_CATEGORY = {
+    "MAIN": ("HOT_WOK", "热菜炉灶"),
+    "VEGETABLE": ("HOT_WOK", "热菜炉灶"),
+    "COLD": ("COLD_BAR", "凉菜拼盘"),
+    "SOUP": ("SOUP_POT", "汤羹煲仔"),
+    "DRINK": ("TEA_BAR", "饮品茶吧"),
+    "DESSERT": ("TEA_BAR", "饮品茶吧"),
+    "STAPLE": ("STAPLE_BAR", "主食点心"),
+    "SNACK": ("STAPLE_BAR", "主食点心"),
+}
+
+
 def kitchen_rows(db):
-    return all_rows(db, """SELECT k.*,t.table_code,t.display_name FROM kitchen_queue k
-        JOIN dining_table t ON t.id=k.table_id ORDER BY k.decided_at,k.batch_id,k.order_item_id""")
+    rows = all_rows(db, """SELECT k.*,t.table_code,t.display_name,d.menu_category,
+        GREATEST(0, TIMESTAMPDIFF(SECOND, k.decided_at, CURRENT_TIMESTAMP(3))) AS elapsed_seconds,
+        COALESCE(EXISTS(SELECT 1 FROM service_request r WHERE r.order_item_id=k.order_item_id
+            AND r.request_kind='REMIND_DISH' AND r.status='PENDING'),0) AS is_reminded
+        FROM kitchen_queue k
+        JOIN dining_table t ON t.id=k.table_id
+        JOIN order_item oi ON oi.id=k.order_item_id
+        JOIN dish d ON d.id=oi.dish_id
+        ORDER BY k.decided_at,k.batch_id,k.order_item_id""")
+    for row in rows:
+        station, label = STATION_BY_CATEGORY.get(row.get("menu_category", "MAIN"), ("HOT_WOK", "热菜炉灶"))
+        row["station"] = station
+        row["station_label"] = label
+    return rows
 
 
 def change_stock(db, day, dish_id, body, actor):
@@ -113,3 +138,41 @@ def audit_for_visit(db, sid):
     return all_rows(db, """SELECT a.event_code,a.object_kind,a.object_id,a.reason_code,a.happened_at,u.username AS actor
         FROM audit_event a LEFT JOIN app_account u ON u.id=a.actor_id
         WHERE a.session_id=%s ORDER BY a.id DESC LIMIT 100""",(sid,))
+
+
+def settlements(db, day=None):
+    params = (day,) if day else ()
+    where_day = "AND s.business_date=%s" if day else ""
+    rows = all_rows(db, f"""SELECT s.id AS session_id,t.table_code,t.display_name,s.business_date,
+        s.guest_count,(s.member_id IS NOT NULL) AS is_member,s.opened_at,s.closed_at,
+        COALESCE(p.subtotal_fen,0) AS subtotal_fen,COALESCE(p.discount_fen,0) AS discount_fen,
+        COALESCE(p.payable_fen,0) AS payable_fen,COALESCE(p.rate_percent,100) AS rate_percent,
+        p.discount_kind,u.username AS collected_by_name
+        FROM meal_session s
+        JOIN dining_table t ON t.id=s.table_id
+        LEFT JOIN meal_payment p ON p.session_id=s.id
+        LEFT JOIN app_account u ON u.id=p.collected_by
+        WHERE s.closed_at IS NOT NULL {where_day}
+        ORDER BY s.closed_at DESC LIMIT 60""", params)
+    if rows:
+        ids = [r["session_id"] for r in rows]
+        placeholders = ",".join(["%s"] * len(ids))
+        dish_rows = all_rows(db, f"""SELECT b.session_id,i.dish_name_snapshot AS name,i.quantity,i.price_fen_snapshot AS price_fen
+            FROM order_item i JOIN order_batch b ON b.id=i.batch_id
+            WHERE b.session_id IN ({placeholders}) AND b.status='CONFIRMED'
+            AND i.kitchen_state NOT IN ('CANCELLED','ABORTED') ORDER BY i.id""", ids)
+        by_sid = {}
+        for item in dish_rows:
+            by_sid.setdefault(item["session_id"], []).append({
+                "name": item["name"], "quantity": item["quantity"], "price_fen": item["price_fen"]
+            })
+        for r in rows:
+            r["items"] = by_sid.get(r["session_id"], [])
+    summary = {
+        "closed_count": len(rows),
+        "paid_count": sum(1 for r in rows if r["payable_fen"] > 0),
+        "subtotal_fen": sum(int(r["subtotal_fen"]) for r in rows),
+        "discount_fen": sum(int(r["discount_fen"]) for r in rows),
+        "payable_fen": sum(int(r["payable_fen"]) for r in rows),
+    }
+    return {"business_date": day, "summary": summary, "rows": rows}

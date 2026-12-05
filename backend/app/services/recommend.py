@@ -10,7 +10,6 @@ from app.services.menu import menu_rows, recommendation_context, settings, visit
 from app.services.orders import batch_items, bill_total, current_draft
 from app.services.tastes import catalog, groups_for_ids, named_groups
 
-
 SLOT_LABEL = {"MEAT":"荤菜", "VEGETABLE":"素菜", "SOUP":"汤"}
 SPICY_TASTES = {"麻辣","微辣","鲜辣","酸辣","香辣"}
 LIGHT_TASTES = {"清淡","清鲜"}
@@ -110,12 +109,35 @@ def taste_coverage(rows,requested):
             "missing":[g for g in requested if g not in covered]}
 
 
-def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_options=(), prefer_dishes=False):
+def item_conflicts(row, session, relaxed_cuisine=None):
+    warnings = []
+    if row.get("allergy_matches"):
+        warnings.append("含过敏原声明：" + "、".join(row["allergy_matches"]))
+    if row.get("diet_matches"):
+        warnings.append("含本桌忌口：" + "、".join(row["diet_matches"]))
+    if session.get("avoid_spicy") and (
+        "香辣" in row.get("taste_groups", ()) or any(t["name"] in SPICY_TASTES for t in row.get("tastes", ()))
+    ):
+        warnings.append("含香辣风味（本桌此前偏好少辣）")
+    if relaxed_cuisine and row.get("cuisine") != relaxed_cuisine:
+        warnings.append(f"跨菜系推荐（原设 {relaxed_cuisine}）")
+    return warnings
+
+
+def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_options=(), prefer_dishes=False,
+              query_cuisines=None, query_tastes=None, relax_restrictions=False, exclude_cuisines=None):
     session=visit(db,sid)
     context=recommendation_context(session,settings(db,sid))
     preferences=set(context["taste_ids"])
-    requested=groups_for_ids(catalog(db),preferences)
-    cuisine=context["cuisine"]
+    all_groups=catalog(db)
+    requested=list(dict.fromkeys(query_tastes)) if query_tastes else groups_for_ids(all_groups,preferences)
+    if query_tastes:
+        override_ids={tid for g in all_groups if g["name"] in query_tastes for tid in g["taste_ids"]}
+        preferences=override_ids
+    target_cuisines=set(query_cuisines) if query_cuisines else ({context["cuisine"]} if context["cuisine"] else set())
+    excluded=set(exclude_cuisines or ())
+    if excluded and target_cuisines:
+        target_cuisines-=excluded
     confirmed=int(bill_total(db,sid))
     budget=session["budget_fen"]
     remaining=None if budget is None else gross_budget_limit(session,budget)-confirmed
@@ -127,10 +149,20 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
             fail(404,"ORDER_NOT_FOUND","没有找到本桌退回批次")
         reference=batch_items(db,returned_batch_id)
     dishes=menu_rows(db,session["business_date"],sid)
-    avoid_spicy=prefer_mild(dishes,context)
+    avoid_spicy=False if (query_tastes and "香辣" in query_tastes) else (False if relax_restrictions else prefer_mild(dishes,context))
     draft_ids={r["dish_id"] for r in draft["items"]}
-    eligible=[r for r in dishes if not r["issue"] and
-              (not cuisine or r["cuisine"]==cuisine or r["id"] in draft_ids)]
+    def in_cuisine_scope(r):
+        if excluded and r["cuisine"] in excluded:
+            return False
+        if not target_cuisines:
+            return True
+        return r["cuisine"] in target_cuisines
+    def issue_allowed(r):
+        if not r["issue"]:
+            return True
+        return relax_restrictions and r["issue"]=="EXCLUSION_CONFLICT"
+    eligible=[r for r in dishes if issue_allowed(r) and (in_cuisine_scope(r) or r["id"] in draft_ids)]
+    cuisine_label="、".join(sorted(target_cuisines)) if target_cuisines else None
     by_id={r["id"]:r for r in eligible}
     locked={r["dish_id"]:r["quantity"] for r in draft["items"] if r["dish_id"] in by_id
             and r["quantity"]<=by_id[r["dish_id"]]["available_qty"]}
@@ -160,7 +192,7 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
         candidates=sorted(candidates,key=lambda r:(r["id"] not in must,rank(r)))[:40]
     deadline=monotonic()+1
     # Off-scope rows already in the cart may be retained, but never proposed as new picks.
-    candidates=[r for r in candidates if not cuisine or r["cuisine"]==cuisine or r["id"] in locked]
+    candidates=[r for r in candidates if in_cuisine_scope(r) or r["id"] in locked]
     status,items=solve(candidates,counts,locked,remaining,preferences,keep,deadline,
                       avoid_spicy=avoid_spicy,requested=requested)
     if status=="INFEASIBLE" and remaining is not None:
@@ -196,16 +228,23 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
         extras=within or extras[:3]
         options=[r for category in ("DESSERT","SNACK","DRINK")
                  if (r:=next((x for x in extras if x["menu_category"]==category),None)) is not None]
+        if len(options)<3:
+            if staple:=next((x for x in extras if x["menu_category"]=="STAPLE" and x not in options),None):
+                options.append(staple)
         options.extend(r for r in extras if r not in options)
         options=[r | {"estimated_bill":bill_summary(session,confirmed+total+r["price_fen"])} for r in options[:3]]
     individual_options=not items and not options and next_slot!="EXTRA"
     if individual_options:
         options=variety([r for r in candidates if r["id"] not in locked and r["meal_slot"]!="EXTRA"])[:3]
+    missing_requested=bool(requested and len(taste_coverage(options,requested)["picked"])<min(len(requested),3))
     additive=prefer_dishes and bool(requested) and (next_slot=="EXTRA" or len(requested)>1)
-    if additive:
+    if additive or (len(requested)>1 and missing_requested and next_slot!="EXTRA"):
         previously_served={row["id"] for row in served_slots}
-        new_choices=variety([r for r in candidates if r["id"] not in locked and r["id"] not in previously_served
-                             and r["meal_slot"]!="EXTRA"])[:3]
+        pool=[r for r in candidates if r["id"] not in locked and r["id"] not in previously_served
+              and r["meal_slot"]!="EXTRA"]
+        if not pool:
+            pool=[r for r in candidates if r["id"] not in locked and r["meal_slot"]!="EXTRA"]
+        new_choices=variety(pool)[:3]
         if len(taste_coverage(new_choices,requested)["picked"])>len(taste_coverage(options,requested)["picked"]):
             options=new_choices
             if next_slot=="EXTRA":
@@ -222,20 +261,23 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
         if a and b and (a["price_fen"],a["quantity"])==(b["price_fen"],b["quantity"]):
             continue
         changes.append({"dish_id":identity,"before":a,"after":b})
+    relaxed_origin=context["cuisine"] if (relax_restrictions and not query_cuisines) else None
+    options=[r | {"conflict_warnings":item_conflicts(r,session,relaxed_origin)} for r in options]
+    reminders=list(dict.fromkeys(w for r in options for w in r.get("conflict_warnings",())))
     if additive:
         summary="原餐单已保留。这里按本桌口味挑了几道可以再加的菜。"
-    elif individual_options and cuisine:
+    elif individual_options and cuisine_label:
         available_slots=Counter(r["meal_slot"] for r in eligible)
         missing="、".join(label for slot,label in SLOT_LABEL.items() if counts[slot]>available_slots[slot])
         if options:
             shortage=f"还缺合适的{missing}" if missing else "暂时凑不齐整桌"
-            summary=f"{cuisine}{shortage}。可以先从以下{cuisine}里选，也可以告诉我「不限菜系」，再一起搭配。"
+            summary=f"{cuisine_label}{shortage}。可以先从以下{cuisine_label}里选，也可以告诉我「换个菜系」或「不限菜系」，再一起搭配。"
         else:
-            summary=f"目前没有其他符合本桌条件的{cuisine}可选。你可以告诉我「不限菜系」，查看更多选择。"
+            summary=f"目前没有其他符合本桌条件的{cuisine_label}可选。你可以告诉我「换个菜系」或「不限菜系」，查看更多选择。"
     elif individual_options and options:
         summary="目前凑不齐整桌，先帮你挑了几道有货的菜，可以逐道加进餐单。"
     elif options and next_slot=="EXTRA":
-        summary="还可以搭配以下甜品、小吃或饮品。" if len(options)==3 else "当前条件下可搭配的餐后品不足三项。"
+        summary="还可以搭配以下甜品、小吃、主食或饮品。" if len(options)==3 else "当前条件下可搭配的餐后品不足三项。"
     elif items:
         summary="可按本餐条件完成搭配。" if len(options)>=3 else "合格候选不足三项，可选已校验结果或继续手点。"
     elif status in {"FEASIBLE","OPTIMAL"}:
@@ -248,8 +290,10 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
     over=max(0,estimated_bill["payable_fen"]-budget) if budget is not None else 0
     if over:
         summary+=f" 预计超过预算 ¥{over/100:g}。"
-    if avoid_spicy and any(any(t["name"] in SPICY_TASTES for t in r["tastes"]) for r in options):
+    if avoid_spicy and any("香辣" in r["taste_groups"] or any(t["name"] in SPICY_TASTES for t in r["tastes"]) for r in options):
         summary+=" 部分候选带辣，口味见菜卡标签。"
+    if reminders:
+        summary=f"⚠ 提醒：以下菜品涉及本桌限制（{'；'.join(reminders)}），已按您的需要照常为您推荐。"+summary
     coverage=taste_coverage(options,requested)
     if len(requested)>1 and coverage["picked"]:
         summary+=" 这组候选照顾到"+"、".join(coverage["picked"])+"。"
@@ -261,5 +305,5 @@ def recommend(db, sid, returned_batch_id=None, force_dish_id=None, previous_opti
     return {"status":status,"items":items,"over_budget_fen":over,"estimated_bill":estimated_bill,"options":options,"next_slot":next_slot,"counts":counts,
             "confirmed_total_fen":confirmed,"suggested_total_fen":subtotal,"difference_fen":subtotal-before,
             "changes":changes if items else [],"draft_id":draft["id"],"draft_version":draft["draft_version"],
-            "context":context,"adoptable":adoptable,"taste_coverage":coverage,
-            "message":summary}
+            "context":context,"adoptable":adoptable,"taste_coverage":coverage,"reminders":reminders,
+            "qa_override":bool(relax_restrictions),"message":summary}

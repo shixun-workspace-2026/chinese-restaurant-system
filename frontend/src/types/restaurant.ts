@@ -16,7 +16,7 @@ export interface Dish {
   id: number; dish_code: string; name: string; cuisine: string; menu_category: string; meal_slot: string;
   price_fen: number; serving_unit: string; image_path: string | null; image_license: string | null;
   available_qty: number; is_listed: number | boolean; version_no: number; stock_updated_at: string | null;
-  issue: string | null; composition: string; tastes: Taste[]; allergens: string[]; diet_matches?: string[]; verified_recipe: boolean;
+  issue: string | null; composition: string; tastes: Taste[]; taste_groups?: string[]; allergens: string[]; diet_matches?: string[]; verified_recipe: boolean;
   allergy_matches?: string[];
 }
 export interface Item {
@@ -27,10 +27,29 @@ export interface Item {
 export interface Draft { id: number | null; draft_version: number; items: Item[] }
 export interface Batch { id: number; status: string; items: Item[]; return_reason: string | null; changes: {dish_id:number|null;code:string;detail:string;current_price_fen?:number;available_qty?:number}[] }
 export interface RequestRow { id: number; request_kind: string; status: string; order_item_id?:number|null; dish_name?: string }
-export interface Visit { id: number; table_code: string; display_name: string; business_date: string; guest_count: number; budget_fen: number | null; dining_context: string; preferred_cuisine:string|null; avoid_spicy:boolean; taste_ids: number[]; exclusions: Exclusion[]; bill_version: number; is_member: boolean; phone_bound: boolean }
+export interface Visit { id: number; table_code: string; display_name: string; business_date: string; guest_count: number; budget_fen: number | null; dining_context: string; preferred_cuisine:string|null; avoid_spicy:boolean; taste_ids: number[]; taste_groups?: string[]; exclusions: Exclusion[]; bill_version: number; is_member: boolean; phone_bound: boolean }
 export interface Bill {
   subtotal_fen: number; discount_fen: number; payable_fen: number; rate_percent: number;
   discount_kind: 'GUEST' | 'GUEST_STANDARD' | 'GUEST_TUESDAY' | 'MEMBER' | 'MEMBER_TUESDAY';
+}
+export interface MemberHistory {
+  id: number; display_name: string; total_fen: number; closed_at: string;
+  bill?: Bill | null; batches?: Batch[];
+}
+export interface MemberProfile {
+  phone?: string | null; taste_ids: number[]; history: MemberHistory[];
+}
+export interface SettlementRow {
+  session_id: number; table_code: string; display_name: string; business_date: string;
+  guest_count: number; is_member: number | boolean; opened_at: string; closed_at: string;
+  subtotal_fen: number; discount_fen: number; payable_fen: number; rate_percent: number;
+  discount_kind: Bill['discount_kind'] | null; collected_by_name: string | null;
+  items: { name: string; quantity: number; price_fen: number }[];
+}
+export interface SettlementsResponse {
+  business_date: string | null;
+  summary: { closed_count: number; paid_count: number; subtotal_fen: number; discount_fen: number; payable_fen: number };
+  rows: SettlementRow[];
 }
 export const discountName: Record<Bill['discount_kind'],string> = {
   GUEST:'顾客优惠', GUEST_STANDARD:'普通顾客', GUEST_TUESDAY:'周二顾客优惠', MEMBER:'会员优惠', MEMBER_TUESDAY:'周二会员日',
@@ -61,4 +80,87 @@ export const labels: Record<string,string> = {
   WATER:'加水', CHILD_CHAIR:'儿童椅', SERVING_CHOPSTICKS:'公筷', REMIND_DISH:'催菜', CHECKOUT:'请求结账', OTHER:'其他服务',
   OUT_OF_STOCK:'已售罄', NOT_LISTED:'已下架', EXCLUSION_CONFLICT:'过敏原冲突', ALLERGEN_UNVERIFIED:'待店员核实',
   PRICE_CHANGED:'价格变化', STOCK_CHANGED:'供餐有变化', BUDGET_EXCEEDED:'超出预算',
+}
+
+export interface ConflictWarning {
+  type: 'ALLERGY' | 'AVOID' | 'SPICY' | 'CUISINE' | string
+  label: string
+  detail: string
+  blocking?: boolean
+}
+
+export interface ReminderEntry {
+  dish_id: number
+  dish_name: string
+  type: string
+  label: string
+  detail: string
+  message: string
+}
+
+export interface ModifierOption {
+  id: number
+  option_name: string
+  price_delta_fen: number
+  is_default: boolean
+}
+
+export interface ModifierGroup {
+  id: number
+  group_name: string
+  is_required: boolean
+  max_select: number
+  options: ModifierOption[]
+}
+
+export interface SelectedModifier {
+  option_id: number
+  group_name: string
+  option_name: string
+  price_delta_fen: number
+}
+
+export interface Dish {
+  conflict_warnings?: (ConflictWarning | string)[]
+  modifier_groups?: ModifierGroup[]
+}
+
+export function stripNotePrefixes(note?: string | null): string {
+  let clean = (note || '').trim()
+  let prev = ''
+  while (clean && clean !== prev) {
+    prev = clean
+    clean = clean.replace(/^\[(?:已确认提醒|规格)\][^·｜]*(?:[·｜]\s*|$)/, '').trim()
+  }
+  return clean
+}
+
+export interface Item {
+  preparation_note?: string | null
+  conflict_acknowledged?: boolean
+  modifiers?: SelectedModifier[]
+  modifier_option_ids?: number[]
+  modifier_delta_fen?: number
+}
+
+export interface Plan {
+  reminders?: (ReminderEntry | string)[]
+  qa_override?: boolean
+}
+
+export interface AgentConfigStatus {
+  configured: boolean
+  mode: 'MODEL' | 'LOCAL'
+  base_url: string
+  model_name: string
+  has_api_key: boolean
+  source: 'runtime' | 'env' | 'none' | string
+}
+
+export interface AgentTestResult {
+  ok: boolean
+  latency_ms: number
+  model_name: string
+  reply_preview?: string
+  error?: string
 }

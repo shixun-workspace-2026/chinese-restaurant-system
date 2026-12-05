@@ -1,13 +1,15 @@
 """HTTP acceptance against a fresh demo database."""
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from statistics import quantiles
 from time import perf_counter
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
+
+from verify_model_adapter import verify as verify_model_adapter
 
 BASE = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:18091/api/v1")
 PASSWORD = os.environ.get("DEMO_ACCOUNT_PASSWORD", "table-demo-2026")
@@ -124,8 +126,9 @@ request("/kitchen/queue",token=t1,expected=401)
 m=request("/guest/menu",token=t1)
 dishes={d["dish_code"]:d for d in m["dishes"]}
 assert sum(d["menu_category"]=="DRINK" for d in dishes.values())==6
+assert sum(d["menu_category"]=="STAPLE" for d in dishes.values())==4
 assert len({d["cuisine"] for d in dishes.values() if d["menu_category"]!="DRINK"})==9
-assert len(dishes)==51 and all(d["image_path"] for d in dishes.values())
+assert len(dishes)==55 and all(d["image_path"] for d in dishes.values())
 request("/guest/settings","PUT",{"guest_count":4,"exclusions":[{"code":"SEA_CUCUMBER","kind":"ALLERGY"}]},t2)
 fish_notes=next(r for r in request("/guest/menu",token=t2)["dishes"] if r["dish_code"]=="LU-04")
 assert fish_notes["name"]=="葱烧海参" and fish_notes["issue"]=="EXCLUSION_CONFLICT",fish_notes
@@ -269,8 +272,7 @@ assert request("/member/profile",token=member)["taste_ids"]==[]
 print("Main flow passed: 190.00 -> 184.00 -> 196.00, traces, roles, service, kitchen and member history",flush=True)
 
 _,(u1,u2)=two_tables()
-from verify_model_adapter import verify
-verify(u2,dishes)
+verify_model_adapter(u2,dishes)
 draft(u2,[])
 affected=dishes["LU-05"]["id"]
 price_draft=draft(u1,["LU-05"])
@@ -288,6 +290,7 @@ row=stock_row("LU-05")
 request(f"/staff/stock/{affected}","PUT",{"available_qty":-1,"price_fen":cost,
         "is_listed":True,"version_no":row["version_no"]},staff,expected=422)
 
+discard_before = {"LU-04": stock_row("LU-04")["available_qty"], "LU-05": stock_row("LU-05")["available_qty"]}
 discard,_=submit(u1,draft(u1,["LU-05","LU-04"]))
 request(f"/staff/orders/{discard['id']}/confirm","POST",token=staff)
 discarded=[i for i in request("/kitchen/queue",token=kitchen) if i["batch_id"]==discard["id"]]
@@ -299,9 +302,11 @@ for i,action in ((cancelled,"cancel"),(aborted,"abort")):
         version=request(f"/kitchen/items/{identity}/cook","POST",{"expected_version":version},kitchen)["state_version"]
     response=request(f"/staff/items/{identity}/{action}","POST",{"expected_version":version,"reason":"联调异常供餐"},staff)
     assert response["kitchen_state"] in {"CANCELLED","ABORTED"}
+assert stock_row("LU-05")["available_qty"] == discard_before["LU-05"], "QUEUED cancel must restore daily stock"
+assert stock_row("LU-04")["available_qty"] == discard_before["LU-04"] - 1, "COOKING abort keeps stock deducted"
 assert state(u1)["confirmed_total_fen"]==0
 events=request(f"/staff/visits/{state(u1)['visit']['id']}",token=staff)["audit"]
-assert {"CANCELLED","ABORTED"}<={x["event_code"] for x in events}
+assert {"CANCELLED","ABORTED","STOCK_RESTORED"}<={x["event_code"] for x in events}
 
 for _ in range(10):
     write_stock("LU-05",1)
@@ -339,10 +344,10 @@ for _ in range(10):
     token=scan(opened)["token"]
     d=draft(token,['LU-05'])
     sid=opened['session_id']
-    def try_submit():
-        return request('/guest/orders','POST',{'draft_id':d['id'],'draft_version':d['draft_version'],'request_id':uuid4().hex},token,expected=None)
-    def try_close():
-        return request(f'/staff/visits/{sid}/close','POST',{'expected_version':1},staff,expected=None)
+    def try_submit(cur_d=d, cur_token=token):
+        return request('/guest/orders','POST',{'draft_id':cur_d['id'],'draft_version':cur_d['draft_version'],'request_id':uuid4().hex},cur_token,expected=None)
+    def try_close(cur_sid=sid):
+        return request(f'/staff/visits/{cur_sid}/close','POST',{'expected_version':1},staff,expected=None)
     with ThreadPoolExecutor(max_workers=2) as pool:
         submitted=pool.submit(try_submit)
         closed=pool.submit(try_close)
@@ -351,6 +356,20 @@ for _ in range(10):
     serve_queue()
     close(token)
     request('/guest/state',token=token,expected=401)
+reg=request("/auth/member/register","POST",{"phone":"13800001188"})
+assert reg["role"]=="MEMBER" and reg["token"]
+request("/auth/member/password","POST",{"old_password":"001188","new_password":"newpass88"},reg["token"])
+relogin=request("/auth/member/login","POST",{"phone":"13800001188","password":"newpass88"})
+assert relogin["token"]
+opened_unlink=request('/staff/tables/T01/open','POST',{'guest_count':2},staff)
+guest_unlink=scan(opened_unlink)["token"]
+request("/guest/member","POST",token=guest_unlink,extra={"X-Member-Token":"Bearer "+relogin["token"]})
+assert state(guest_unlink)["visit"]["is_member"] is True
+request("/guest/member","DELETE",token=guest_unlink)
+assert state(guest_unlink)["visit"]["is_member"] is False
+close(guest_unlink)
+ledger=request("/staff/settlements",token=staff)
+assert ledger["summary"]["closed_count"]>=1 and ledger["summary"]["payable_fen"]>0 and ledger["rows"],ledger
 if os.environ.get("DB_NAME","").startswith("restaurant_pbl_check_"):
     from app.db import one, transaction
 
@@ -380,6 +399,25 @@ if os.environ.get("DB_NAME","").startswith("restaurant_pbl_check_"):
     serve_queue()
     tuesday_receipt=close(tuesday_guest)["bill"]
     assert tuesday_receipt["discount_kind"]=="MEMBER_TUESDAY" and tuesday_receipt["payable_fen"]==4582,tuesday_receipt
+
+    # V2: Engine mode, safe agent-config read, and acknowledged conflict + kitchen prep note
+    assert request("/health").get("engine_mode") in {"LOCAL","MODEL"}
+    cfg=request("/staff/agent-config",token=staff)
+    assert "mode" in cfg and "api_key" not in cfg,cfg
+    ack_open=request("/staff/tables/T01/open","POST",{"guest_count":2},staff)
+    ack_guest=scan(ack_open)["token"]
+    request("/guest/settings","PUT",{"guest_count":2,"exclusions":[{"code":"PEANUT","kind":"ALLERGY"}]},ack_guest)
+    gongbao=next(d for d in request("/guest/menu",token=ack_guest)["dishes"] if any("花生" in a for a in d["allergens"]))
+    ack_draft=request("/guest/draft","PUT",{"draft_id":None,"draft_version":0,"items":[
+        {"dish_id":gongbao["id"],"quantity":1,"note":"少油免葱","acknowledge_conflicts":True}
+    ]},ack_guest)
+    assert ack_draft["items"][0].get("conflict_acknowledged") and "少油免葱" in (ack_draft["items"][0].get("preparation_note") or ""),ack_draft
+    ack_batch,_=submit(ack_guest,ack_draft)
+    request(f"/staff/orders/{ack_batch['id']}/confirm","POST",token=staff)
+    q_notes=[i.get("preparation_note") or "" for i in request("/kitchen/queue",token=kitchen)]
+    assert any("[已确认提醒]" in n and "少油免葱" in n for n in q_notes),q_notes
+    serve_queue()
+    close(ack_guest)
 
 print('Code-free join, temporary memory cleanup, weekday and Tuesday bills and paid receipt replay passed.',flush=True)
 print('Concurrent checkout/add-on exclusion: 10/10.',flush=True)

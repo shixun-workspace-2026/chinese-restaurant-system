@@ -11,9 +11,11 @@ async function run(){
   mkdirSync(folder,{recursive:true});
   const browser=await chromium.launch({executablePath:process.env.TEST_BROWSER_PATH,headless:true});
   const errors=[];
+  const logs=[];
   async function page(width,height){
     const p=await browser.newPage({viewport:{width,height},reducedMotion:"reduce"});
     p.on("pageerror", e=>errors.push(e.message));
+    p.on("console", m=>{ if(m.type()==="error") logs.push(m.text()); });
     return p;
   }
   async function login(p,path,name){
@@ -30,7 +32,7 @@ async function run(){
     await p.getByRole("heading",{name:"我的餐单",exact:true}).waitFor();
   }
   async function entryReady(p){
-    await p.getByRole("button",{name:/餐单/}).waitFor();
+    await p.locator(".bill-entry").waitFor();
     assert.equal(await p.getByLabel("本餐码",{exact:true}).count(),0);
   }
   async function chat(p,text){
@@ -45,13 +47,14 @@ async function run(){
   async function noOverflow(p,width){
     assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width);
   }
+  const front=await page(1440,1000);
+  const kitchen=await page(1440,1000);
+  const desktop=await page(1440,1000);
+  const mobile=await page(390,844);
   try {
-    const front=await page(1440,1000);
-    const kitchen=await page(1440,1000);
-    const desktop=await page(1440,1000);
-    const mobile=await page(390,844);
     const publicData=await (await desktop.request.get(base+"/api/v1/catalog")).json();
-    assert.equal(publicData.dishes.length,51);
+    assert.equal(publicData.dishes.length,55);
+    assert.equal(publicData.dishes.filter(d=>d.menu_category==="STAPLE").length,4);
     assert.ok(publicData.dishes.every(d=>!("recipe_id" in d)));
     await desktop.goto(base);
     const picker=desktop.locator(".home-slide-button");
@@ -64,15 +67,78 @@ async function run(){
     }
     await button(desktop,"下一道特色菜").click();
     assert.equal(await picker.first().getAttribute("aria-pressed"),"true");
+    await desktop.locator(".hero-pause-btn").waitFor();
+    await desktop.locator(".hero-arrow-btn").last().click();
+    assert.equal(await picker.nth(1).getAttribute("aria-pressed"),"true");
+    await picker.first().click();
+    await desktop.waitForFunction(() => {
+      const first = document.querySelectorAll(".home-hero-visual img")[0];
+      return Boolean(first && getComputedStyle(first).opacity === "1");
+    });
+    const heroClarity = await desktop.evaluate(() => {
+      window.scrollTo(0, 0);
+      const stage = document.querySelector(".hero-stage");
+      const backdrop = document.querySelector(".hero-backdrop.home-hero-visual");
+      const activeImg = document.querySelector(".home-hero-visual img.is-active");
+      const scrim = document.querySelector(".hero-scrim");
+      const box = backdrop ? backdrop.getBoundingClientRect() : null;
+      const stageBox = stage ? stage.getBoundingClientRect() : null;
+      const rightFoodHit = stageBox ? document.elementFromPoint(stageBox.left + stageBox.width * 0.72, stageBox.top + stageBox.height * 0.45) : null;
+      return {
+        hasScrim: Boolean(scrim),
+        fullBleedWidth: box ? box.width : 0,
+        fullBleedHeight: box ? box.height : 0,
+        rightHit: rightFoodHit ? rightFoodHit.tagName + "." + rightFoodHit.className : "null",
+        rightFoodUnobstructed: Boolean(rightFoodHit && rightFoodHit.closest(".hero-stage") && !rightFoodHit.closest(".hero-copy")),
+        imgVisible: Boolean(activeImg && getComputedStyle(activeImg).opacity === "1"),
+      };
+    });
+    assert.ok(!heroClarity.hasScrim && heroClarity.fullBleedWidth >= 1200 && heroClarity.fullBleedHeight >= 450, JSON.stringify(heroClarity));
+    assert.ok(heroClarity.rightFoodUnobstructed && heroClarity.imgVisible, JSON.stringify(heroClarity));
     const cuisines=desktop.getByRole("button",{name:/^[赣川粤湘苏浙鲁闽徽]菜$/,exact:false});
     assert.equal(await cuisines.count(),9);
     await button(desktop,"赣菜").click();
     assert.equal(await desktop.locator(".home-dish-card").count(),5);
-    const featuredLink=await desktop.locator(".home-dish-card").first().getAttribute("href");
-    assert.match(featuredLink,/^\/order\?dish=\d+$/);
+    const featuredLink=await desktop.locator(".home-dish-card .home-dish-link").first().getAttribute("href");
+    assert.match(featuredLink,/^\/dish\/\d+$/);
+    await desktop.locator(".hero-cat-btn").first().hover();
+    await desktop.locator(".hero-cat-flyout").waitFor();
+    await desktop.waitForFunction(() => {
+      const el = document.querySelector(".hero-cat-flyout");
+      return Boolean(el && getComputedStyle(el).opacity === "1");
+    });
+    const flyoutTopHit = await desktop.evaluate(() => {
+      const box = document.querySelector(".hero-cat-flyout").getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width * 0.45, box.top + box.height * 0.45);
+      return Boolean(hit && hit.closest(".hero-cat-flyout"));
+    });
+    assert.ok(flyoutTopHit, "Category flyout must stack cleanly above hero headline/buttons");
+    await desktop.screenshot({path:join(folder,"homepage-flyout.png")});
+    await desktop.mouse.move(10, 420);
+    await desktop.waitForTimeout(160);
+    await desktop.locator(".nav-cart-pill").click();
+    await desktop.locator(".global-cart-drawer").waitFor();
+    await desktop.locator(".gcart-close").click();
+    await desktop.locator(".mega-trigger").first().hover();
+    await desktop.locator(".mega-dropdown").waitFor();
+    await desktop.mouse.move(10, 420);
+    await desktop.waitForTimeout(220);
     await button(desktop,"全部").click();
     await noOverflow(desktop,1440);
     await desktop.screenshot({path:join(folder,"homepage-desktop.png"),fullPage:true});
+    await desktop.locator(".home-dish-card .home-dish-link").first().click();
+    await desktop.waitForURL("**/dish/*");
+    await desktop.locator(".detail-price-box").waitFor();
+    const modChip = desktop.locator(".mod-chip").filter({ hasText: /\+¥/ }).first();
+    if (await modChip.count()) {
+      await modChip.click();
+      await desktop.locator(".mod-delta-tag").waitFor();
+    }
+    await desktop.getByRole("button",{name:"+ 少油少盐"}).click();
+    assert.match(await desktop.locator(".note-input").inputValue(),/少油少盐/);
+    await desktop.screenshot({path:join(folder,"dish-detail-desktop.png")});
+    await desktop.goto(base);
+    await desktop.locator(".home-slide-button").last().waitFor();
     await mobile.goto(base);
     await mobile.locator(".home-slide-button").last().waitFor();
     await noOverflow(mobile,390);
@@ -84,9 +150,13 @@ async function run(){
     assert.equal(await desktop.locator(".home-hero-visual").count(),0);
     await desktop.screenshot({path:join(folder,"agent-entry-desktop.png")});
 
+    await desktop.goto(base+"/login");
+    await desktop.getByText("13800001103").waitFor();
+    await desktop.getByText("全端演示快捷入口").waitFor();
     await signInMember(desktop);
     await button(desktop,"退出登录").click();
     await desktop.goto(base+"/order");
+    await desktop.getByText("DEMO-FLOOR").waitFor();
     await desktop.locator(".conversation-head").getByRole("button",{name:"开始点餐",exact:true}).click();
     await entryReady(desktop);
     await button(desktop,"绑定手机号").click();
@@ -94,7 +164,11 @@ async function run(){
     await desktop.getByRole("dialog").getByRole("button",{name:"绑定手机号",exact:true}).click();
     await desktop.getByText("手机号已绑定本餐。",{exact:true}).waitFor();
 
+    await front.goto(base+"/staff");
+    await front.getByText("staff2").waitFor();
     await login(front,"/staff","staff");
+    await front.screenshot({path:join(folder,"staff-after-login.png")});
+    assert.equal(await front.locator(".site-nav").count(),0);
     const table=front.locator(".ticket").filter({has:front.getByText("01 桌",{exact:true})});
     await table.waitFor();
     await button(table,"打开餐桌").click();
@@ -103,7 +177,10 @@ async function run(){
     const qrLink=await front.getByRole("link",{name:"打开点餐页",exact:true}).getAttribute("href");
     assert.match(qrLink,/invite=[0-9]+\.[0-9a-f]{64}$/);
     await button(front,"关闭").click();
+    await kitchen.goto(base+"/kitchen");
+    await kitchen.getByText("chef").waitFor();
     await login(kitchen,"/kitchen","kitchen");
+    assert.equal(await kitchen.locator(".site-nav").count(),0);
 
     await mobile.goto(qrLink);
     await entryReady(mobile);
@@ -163,6 +240,9 @@ async function run(){
     const source=desktop.locator(".workspace-evidence summary").filter({hasText:"西湖醋鱼"});
     await source.click();
     await desktop.getByText(/DEMO-(?:\d{4}|VERIFY-B)/).first().waitFor();
+    await chat(desktop,"点一份豆腐");
+    await desktop.locator('[aria-label="澄清候选菜品"] .dish-position').first().waitFor();
+    await desktop.locator(".composer-shortcuts button").filter({hasText:/选第1道/}).waitFor();
 
     await noOverflow(mobile,390);
     await chat(mobile,"我对甲鱼过敏，想吃赣菜");
@@ -178,12 +258,24 @@ async function run(){
     await mobile.screenshot({path:join(folder,"agent-mobile.png")});
     const chosen=(await mobileCards.nth(1).locator("h3").innerText()).trim();
     await chat(mobile,"第二道加两份");
+    await mobile.getByRole("region",{name:"餐单结果"}).last().getByText(chosen+" × 2",{exact:true}).waitFor();
+    await mobile.locator(".composer-draft-bar").getByText("待送厨 2 份").waitFor();
+    await mobile.locator(".composer-draft-bar .draft-toggle").click();
+    await mobile.locator(".composer-draft-expanded").waitFor();
+    await mobile.locator(".composer-draft-bar .draft-toggle").click();
+    await chat(mobile,"清空草稿");
+    await chat(mobile,"撤销刚才的操作");
     const draftEffect=mobile.getByRole("region",{name:"餐单结果"}).last();
     await draftEffect.getByText(chosen+" × 2",{exact:true}).waitFor();
     await mobile.getByRole("link",{name:"菜单",exact:true}).click();
     await mobile.waitForURL(url=>url.pathname==="/menu");
+    await mobile.locator(".menu-tastes button").first().waitFor();
+    assert.equal(await mobile.locator(".menu-tastes button").count(),8);
+    await mobile.locator(".menu-tastes button").filter({hasText:"香辣"}).click();
     await mobile.getByLabel("搜索菜名").fill("麻婆豆腐");
     await mobile.getByRole("heading",{name:"麻婆豆腐",exact:true}).waitFor();
+    assert.equal(await mobile.locator(".dish-card .tag").filter({hasText:/^香辣$/}).count(),1);
+    assert.equal(await mobile.locator(".dish-card .tag").filter({hasText:/^麻辣$/}).count(),0);
     await mobile.getByRole("link",{name:/回点餐助手/}).click();
     await entryReady(mobile);
     await chat(mobile,"确认下单");
@@ -211,6 +303,8 @@ async function run(){
     assert.equal(await button(front,"处理旧单并送厨房").count(),0);
     await chat(mobile,"帮我催菜，催一下"+chosen);
     await button(mobile,"确认催菜").click();
+    await kitchen.bringToFront();
+    await kitchen.getByText("顾客催菜",{exact:true}).waitFor({timeout:8000});
     await front.bringToFront();
     await button(front,"完成").click({timeout:12000});
     await chat(mobile,"再来一杯无糖乌龙茶");
@@ -223,6 +317,10 @@ async function run(){
     assert.equal((await extraOrder.json()).status,"CONFIRMED");
     await kitchen.bringToFront();
     await kitchen.getByRole("heading",{name:/无糖乌龙茶/}).waitFor({timeout:8000});
+    await kitchen.locator(".ops-sla-badge").first().waitFor();
+    await kitchen.getByRole("button",{name:"饮品茶吧",exact:true}).click();
+    await kitchen.getByRole("heading",{name:/无糖乌龙茶/}).waitFor();
+    await kitchen.getByRole("button",{name:"全部档口",exact:true}).click();
     await front.screenshot({path:join(folder,"staff-desktop.png")});
     await kitchen.screenshot({path:join(folder,"kitchen-desktop.png")});
     for(const name of [chosen,"无糖乌龙茶"]){
@@ -236,6 +334,10 @@ async function run(){
       await delivered.waitFor({state:"hidden"});
     }
     await chat(mobile,"买单");
+    await mobile.getByRole("region",{name:"账单结果"}).last().locator(".checkout-ledger").getByText("本桌统一应付").waitFor();
+    await button(mobile.getByRole("region",{name:"账单结果"}).last(),"通知前台结账").click();
+    await mobile.getByRole("region",{name:"账单结果"}).getByText(/已通知前台来结账/).last().waitFor();
+    await button(mobile.getByRole("region",{name:"账单结果"}).last(),"取消结账通知").click();
     await button(mobile.getByRole("region",{name:"账单结果"}).last(),"通知前台结账").click();
     await mobile.getByRole("region",{name:"账单结果"}).getByText(/已通知前台来结账/).last().waitFor();
     await front.bringToFront();
@@ -246,6 +348,14 @@ async function run(){
     await front.screenshot({path:join(folder,"payment-discount.png")});
     await button(front,"确认已收款并关台").click();
     await front.getByText(/已记录收款.*已关台/).waitFor();
+    await button(front,"营收账单").click();
+    await button(front,"营收账单").click();
+    await front.getByText("实收营收总额",{exact:true}).waitFor();
+    await button(front,"AI 引擎配置").click();
+    await front.getByText("AI 对话引擎配置",{exact:true}).waitFor();
+    assert.equal(await front.getByLabel(/接口 Base URL/).inputValue(),"https://api.deepseek.com/v1");
+    assert.equal(await front.getByLabel("模型名称").inputValue(),"deepseek-chat");
+    await button(front,"餐桌与服务").click();
     await mobile.getByText(/本餐已结束.*已清除/).waitFor({timeout:12000});
     assert.equal(await mobile.evaluate(()=>localStorage.getItem("restaurantGuest")),null);
     await signInMember(desktop);
@@ -257,6 +367,19 @@ async function run(){
     await desktop.screenshot({path:join(folder,"member-entry.png")});
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({mobile_width:390,desktop_width:1440,featured_dishes:5,cuisines:9,kitchen_visibility_ms:delay,errors:0}));
+  } catch (err) {
+    const diag = {
+      url: desktop?.url?.(),
+      status: await desktop?.locator(".workspace-status").allTextContents().catch(() => []),
+      turns: await desktop?.locator(".dialogue-turn").allTextContents().catch(() => []),
+      cards: await desktop?.locator(".order-suggestions .dish-card").count().catch(() => -1),
+      prefs: await desktop?.locator(".current-preferences").textContent().catch(() => null),
+      formErr: await desktop?.locator(".sign-in .error, .sign-in button.primary").allTextContents().catch(() => []),
+      logs,
+      errors,
+    };
+    console.error("BROWSER_DIAG:", JSON.stringify(diag));
+    throw err;
   } finally {
     await browser.close();
   }

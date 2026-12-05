@@ -1,10 +1,10 @@
 """Reproducible CP-SAT / greedy evaluation on synthetic menus."""
-from collections import Counter
-from itertools import combinations, product
 import json
 import os
-from random import Random
 import sys
+from collections import Counter
+from itertools import combinations, product
+from random import Random
 from statistics import mean
 from time import monotonic
 from urllib.parse import urlsplit
@@ -32,7 +32,7 @@ def menus():
 def feasible(rows,budget):
     parts=[[r for r in rows if r["meal_slot"]==slot] for slot in COUNTS]
     return any(sum(r["price_fen"] for group in candidate for r in group)<=budget
-               for candidate in product(*(combinations(p,n) for p,n in zip(parts,COUNTS.values()))))
+               for candidate in product(*(combinations(p,n) for p,n in zip(parts,COUNTS.values(),strict=True))))
 
 
 def greedy(rows,budget):

@@ -16,11 +16,11 @@
 2. 在项目根目录执行 `docker compose up --build`。初始化 SQL 由 MySQL 在新数据卷中按顺序执行。
 3. 打开 `http://127.0.0.1:5178`。演示种子由后台在 `DEMO_MODE=1` 时导入。另建 Compose 项目及端口可准备一套独立验收数据。
 
-已有库升级时，依序执行尚未应用的 `003_app.sql` 至 `008_checkout_request.sql`。`008` 在原有服务记录中增加结账通知。员工现场收款后，在前厅核对整桌实收再关台。普通顾客的对话、手机号和本餐偏好随关台清理，餐厅账单独立保留。会员授权保存的长期口味独立保留。
+已有库升级时，依序执行尚未应用的 `003_app.sql` 至 `010_modifiers_seed.sql`。`008` 在原有服务记录中增加结账通知；`009`–`010` 增加加密持久化的运行期大模型配置表与结构化规格种子数据。员工现场收款后，在前厅核对整桌实收再关台。普通顾客的对话、手机号和本餐偏好随关台清理，餐厅账单独立保留。会员授权保存的长期口味独立保留。
 
 ### 已有本机 MySQL
 
-新建项目空库和独立账号。依次执行 `database/001_schema.sql` 至 `008_checkout_request.sql`。设定后端的 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`APP_SECRET`。应用运行时可在 PowerShell 用 `$env:变量名='...'` 赋值。
+新建项目空库和独立账号。依次执行 `database/001_schema.sql` 至 `010_modifiers_seed.sql`。设定后端的 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`APP_SECRET`。应用运行时可在 PowerShell 用 `$env:变量名='...'` 赋值。
 
 在 `backend` 下安装 `requirements.txt`。使用 `DEMO_MODE=1` 时先执行 `python -m app.bootstrap`，再执行 `python -m uvicorn app.main:app --host 127.0.0.1 --port 18090`。在 `frontend` 下执行 `npm ci` 和 `npm run dev -- --port 5178`。Vite 默认代理到 `18090`，可用 `VITE_API_TARGET` 指定另一地址。
 
@@ -30,17 +30,17 @@
 
 金额存整数分，按营业日计算整桌实收。普通顾客周二 9 折，其余日期原价。会员周二 7.9 折，其余日期 8.8 折。折扣按整桌原价计算一次，四舍五入到分。已收款订单保留当时的实收记录。
 
-点名菜系后，新推荐的搭配卡片限于该菜系。顾客可以说「不限菜系」，也可以单独查询汤或饮品来配。口味用清淡、咸鲜、香辣、酸甜、酱香、甜口、清香七组展示。新增同桌口味会保留原偏好，明确说「换成」可替换。推荐会展示覆盖的口味。预算可以超出并显示差额。
+对话助手遵循「以问答为主，提醒后照常推荐」原则：支持单菜系切换、多菜系自由混搭或恢复不限菜系，支持在对话卡片与草稿胶囊条内直选微调备注；当询问或点选含本桌过敏原/忌口或偏辣菜品时，系统会给出醒目安全提醒并仍支持在确认提醒后加菜附带分开盛放备注。口味用清淡、咸鲜、香辣、酸甜、酱香、甜口、清香七组展示，新增同桌口味默认兼顾保留。后厨看板支持按制作档口（热菜炉灶、凉菜拼盘、汤羹煲仔、饮品茶吧、主食点心）筛选与出菜耗时 SLA 预警。
 
-已声明过敏和门店配方、交叉接触记录或明确的公开主料线索匹配时，系统在推荐、加菜和确认下单时拦截对应菜品。未核实的配料仍需向门店核对。价格、余量、批次和后厨进度由数据库读取。采用搭配、改菜、核对订单、查进度和买单可由顾客在对话里发起。确认送厨和结账通知使用对话中的确认按钮，订单、前厅与后厨共用业务数据。导入数据中的定价、配方、批次和库存为演示样例。线上使用图片前按两份图片来源表核实许可。
+未核实的配料仍需向门店核对。价格、余量、批次和后厨进度由数据库读取。采用搭配、多菜带备注点单、歧义菜品澄清、核对订单、查进度和统一结算均可由顾客在对话内发起，订单、前厅与后厨共用同一份事务数据并通过短效单次 SSE 票据实时同步。导入数据中的定价、配方、批次和库存为演示样例，线上使用图片前请按两份图片来源表核实许可。
 
 ## 开发与验收
 
-- Vue 前端在 `frontend/`，FastAPI 后端在 `backend/`。接口前缀 `/api/v1`，业务字段使用 `snake_case`。
-- 首页和未入桌菜单通过 `GET /api/v1/catalog` 读取上架菜品。桌边餐单、配方与批次详情继续使用本餐授权接口。
+- Vue 前端在 `frontend/`（路由懒加载与分包构建），FastAPI 后端按 `routers/`、`services/agent/` 与连接池模块化组织。接口前缀 `/api/v1`，业务字段使用 `snake_case`。
+- 首页和未入桌菜单通过 `GET /api/v1/catalog` 读取上架菜品。桌边餐单、配方与批次详情继续使用本餐授权接口，SSE 长连接经 `POST /api/v1/auth/sse-ticket` 换取单次短效票据。
 - Apifox 可导入 [随项目附的 OpenAPI](docs/openapi.json)，或从本机 FastAPI 地址 `http://127.0.0.1:18090/openapi.json` 获取。顾客与员工凭证通过 `Authorization: Bearer` 发送，关联会员补充 `X-Member-Token`。
-- `backend/tests/verify_flow.py` 用独立演示库检查下单、并发、溯源、过敏约束和关台。用 `TEST_BASE_URL` 指向测试 API。
-- `backend/tests/verify_agent_meal.py` 覆盖同桌多口味、候选回看与换批、序号加菜和撤销、确认送厨、出菜、桌边服务与结账。
+- `backend/tests/verify_flow.py` 用独立演示库检查下单、并发、退菜库存回补、溯源、过敏约束和关台。用 `TEST_BASE_URL` 指向测试 API。
+- `backend/tests/verify_agent_meal.py` 与 `backend/tests/eval_agent_scenarios.py` 覆盖多口味、跨菜系混搭、分菜备注点单、歧义澄清、Prompt 注入防护、SSRF/SSE 防重放、出菜与统一结算。
 - 在 `backend` 目录执行 `python tests/verify_recommendation.py`，设置 Python 模块查找路径为 `backend`。多轮模拟 DeepSeek 协议检查由 `verify_flow.py` 在流程中调用。
 - `frontend/tests/verify_browser.cjs` 用独立演示桌复跑三端界面。运行方法、已测用例及截图见 [改版验收](docs/改版联调验收.md)。初版记录见 [联调验收记录](docs/联调验收.md)。
 - [数据库设计](docs/数据库设计.md) · [本次改版方案](docs/Agent主导点餐改版执行方案.md) · [改版验收](docs/改版联调验收.md) · [新版界面验收](docs/新版界面验收.md)

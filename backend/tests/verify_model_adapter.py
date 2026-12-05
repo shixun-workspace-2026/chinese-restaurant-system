@@ -1,8 +1,8 @@
 """Check multi-turn DeepSeek compatibility against a loopback provider and demo DB."""
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from unittest.mock import patch
-import json
 from uuid import uuid4
 
 from app.core.security import verify_guest

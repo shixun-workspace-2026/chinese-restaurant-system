@@ -724,4 +724,64 @@ INSERT INTO knowledge_entry (kind, dish_id, title, summary, source_url, is_custo
 SELECT 'CULINARY_REFERENCE', id, '南昌市商务局｜赣菜十大名菜', '常见主料参考：甲鱼、粉皮。门店核验线索：甲鱼；复核粉皮与调味料。用于核对菜名、菜系及排查配料，门店实际配方仍待核验。', 'https://swj.nc.gov.cn/ncsswj/zxzx/202102/9b4b78b8e1684e459234048f406edad8.shtml', TRUE
 FROM dish WHERE dish_code = 'GAN-05';
 
+INSERT INTO dish (dish_code, cuisine_id, name, menu_category, meal_slot, price_fen, serving_unit)
+SELECT 'STAPLE-01', id, '五常丝苗米饭', 'STAPLE', 'EXTRA', 500, '碗'
+FROM cuisine WHERE cuisine_code = 'YUE';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 1 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-01' AND t.name = '清淡';
+
+INSERT INTO knowledge_entry (kind, dish_id, title, summary, source_url, is_customer_visible)
+SELECT 'CULINARY_REFERENCE', id, '中餐标准主食资料', '常见主料参考：五常大米、清水。用于核对主食基础配料。', '', TRUE
+FROM dish WHERE dish_code = 'STAPLE-01';
+
+INSERT INTO dish (dish_code, cuisine_id, name, menu_category, meal_slot, price_fen, serving_unit)
+SELECT 'STAPLE-02', id, '扬州蛋炒饭', 'STAPLE', 'EXTRA', 2400, '份'
+FROM cuisine WHERE cuisine_code = 'SU';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 1 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-02' AND t.name = '咸鲜';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 2 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-02' AND t.name = '葱香';
+
+INSERT INTO knowledge_entry (kind, dish_id, title, summary, source_url, is_customer_visible)
+SELECT 'CULINARY_REFERENCE', id, '扬州传统名点参考', '常见主料参考：米饭、鸡蛋、虾仁、火腿丁。门店核验线索：蛋类、甲壳类。', '', TRUE
+FROM dish WHERE dish_code = 'STAPLE-02';
+
+INSERT INTO dish (dish_code, cuisine_id, name, menu_category, meal_slot, price_fen, serving_unit)
+SELECT 'STAPLE-03', id, '招牌葱油拌面', 'STAPLE', 'EXTRA', 2200, '碗'
+FROM cuisine WHERE cuisine_code = 'ZHE';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 1 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-03' AND t.name = '咸鲜';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 2 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-03' AND t.name = '葱香';
+
+INSERT INTO knowledge_entry (kind, dish_id, title, summary, source_url, is_customer_visible)
+SELECT 'CULINARY_REFERENCE', id, '江南风味面食参考', '常见主料参考：小麦面条、小葱、酱油。门店核验线索：复核酱油配料。', '', TRUE
+FROM dish WHERE dish_code = 'STAPLE-03';
+
+INSERT INTO dish (dish_code, cuisine_id, name, menu_category, meal_slot, price_fen, serving_unit)
+SELECT 'STAPLE-04', id, '鲜肉小笼包', 'STAPLE', 'EXTRA', 2600, '笼'
+FROM cuisine WHERE cuisine_code = 'SU';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 1 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-04' AND t.name = '咸鲜';
+
+INSERT INTO dish_taste (dish_id, taste_id, display_order)
+SELECT d.id, t.id, 2 FROM dish AS d CROSS JOIN taste_tag AS t
+WHERE d.dish_code = 'STAPLE-04' AND t.name = '清鲜';
+
+INSERT INTO knowledge_entry (kind, dish_id, title, summary, source_url, is_customer_visible)
+SELECT 'CULINARY_REFERENCE', id, '江南传统点心主食参考', '常见主料参考：猪前腿肉、面粉、高汤皮冻、酱油。门店核验线索：复核调味料。', '', TRUE
+FROM dish WHERE dish_code = 'STAPLE-04';
+
 COMMIT;
