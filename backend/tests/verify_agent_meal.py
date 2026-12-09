@@ -209,6 +209,8 @@ def verify():
     restored_pref = plan(new_guest, "撤销刚才的口味")
     assert set(restored_pref["taste_coverage"]["requested"]) == {"清淡", "香辣"}, restored_pref["taste_coverage"]
     ask(new_guest, "清空草稿")
+    assert state(new_guest)["draft"]["items"]
+    ask(new_guest, "确认清空草稿")
     assert not state(new_guest)["draft"]["items"]
     ask(new_guest, "白切鸡来两份")
     assert any(item["quantity"] == 2 for item in state(new_guest)["draft"]["items"])
@@ -217,12 +219,14 @@ def verify():
     ask(new_guest, "撤销刚才的操作")
     assert any(item["quantity"] == 2 for item in state(new_guest)["draft"]["items"])
     ask(new_guest, "清空草稿")
+    ask(new_guest, "确认清空草稿")
     staples = effect(ask(new_guest, "今天有哪些主食？"), "search_menu")
     assert staples and all(item["menu_category"] == "STAPLE" for item in staples), staples
     ask(new_guest, "麻婆豆腐和五常丝苗米饭各来两份")
     combo_quantities = {row["name"]: row["quantity"] for row in state(new_guest)["draft"]["items"]}
     assert combo_quantities.get("麻婆豆腐") == 2 and combo_quantities.get("五常丝苗米饭") == 2, combo_quantities
     ask(new_guest, "清空草稿")
+    ask(new_guest, "确认清空草稿")
     ask(new_guest, "我对花生过敏，先来点清淡的")
     assert {"code": "PEANUT", "kind": "ALLERGY"} in state(new_guest)["visit"]["exclusions"]
     ask(new_guest, "其实花生可以吃，取消花生过敏")
@@ -247,6 +251,7 @@ def verify():
     shrimp_line = next((i for i in state(new_guest)["draft"]["items"] if "虾" in i["name"]), None)
     assert shrimp_line and shrimp_line.get("conflict_acknowledged") and "分开盛放" in (shrimp_line.get("preparation_note") or ""), shrimp_line
     ask(new_guest, "清空草稿")
+    ask(new_guest, "确认清空草稿")
     # V3: Qwen-style compound ordering with per-dish prep notes + unified checkout ledger
     combo_review = ask(new_guest, "麻婆豆腐两份少油微辣和无糖乌龙茶一杯热饮，帮我核对下单")
     combo_draft = state(new_guest)["draft"]["items"]

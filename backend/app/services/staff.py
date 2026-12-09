@@ -134,10 +134,57 @@ def bind_lot(db, day, dish_id, body, actor):
     return {"lot_id":lot,"lot_code":body.lot_code}
 
 
+AI_TRACE_LABELS = {
+    "AI_RECOMMEND_TABLE": "AI 搭配整桌推荐",
+    "AI_SEARCH_MENU": "AI 实时菜单/对比查询",
+    "AI_SEARCH_EVIDENCE": "AI 菜品配料与批次检索",
+    "AI_EDIT_DRAFT": "AI 修改点餐草稿",
+    "AI_APPLY_PLAN": "AI 采用整桌推荐方案",
+    "AI_REVIEW_ORDER": "AI 餐单核对",
+    "AI_REVIEW_CHECKOUT": "AI 账单结账核对",
+    "AI_MEAL_STATUS": "AI 上菜进度查询",
+    "AI_SUGGEST_SERVICE": "AI 桌边服务建议",
+    "AI_SET_PREFERENCES": "AI 更新本餐偏好/忌口",
+    "AI_CLARIFY_SELECTION": "AI 歧义菜品澄清",
+    "AI_CONFIRM_ACTION": "AI 敏感操作二次确认",
+    "AI_ESCALATION": "AI 资料缺失转人工核实",
+    "AI_REFUSAL": "AI 超范围请求拒答",
+    "AI_GUARD": "AI 安全护栏拦截越权指令",
+}
+
+
 def audit_for_visit(db, sid):
     return all_rows(db, """SELECT a.event_code,a.object_kind,a.object_id,a.reason_code,a.happened_at,u.username AS actor
         FROM audit_event a LEFT JOIN app_account u ON u.id=a.actor_id
         WHERE a.session_id=%s ORDER BY a.id DESC LIMIT 100""",(sid,))
+
+
+def ai_traces_for_sessions(db, sids):
+    """Return anonymized AI tool & evidence invocation traces for sessions (no guest PII or raw text)."""
+    if not sids:
+        return {}
+    placeholders = ",".join(["%s"] * len(sids))
+    rows = all_rows(
+        db,
+        f"""SELECT a.session_id,a.event_code,a.object_kind,a.object_id,a.reason_code,a.happened_at,
+               d.name AS dish_name
+            FROM audit_event a
+            LEFT JOIN dish d ON a.object_kind='dish' AND d.id=a.object_id
+            WHERE a.session_id IN ({placeholders}) AND LEFT(a.event_code, 3)='AI_'
+            ORDER BY a.id ASC""",
+        list(sids),
+    )
+    grouped = {}
+    for row in rows:
+        item = {
+            "event_code": row["event_code"],
+            "label": AI_TRACE_LABELS.get(row["event_code"], row["event_code"]),
+            "dish_name": row["dish_name"],
+            "evidence_ref": row["reason_code"],
+            "happened_at": row["happened_at"],
+        }
+        grouped.setdefault(row["session_id"], []).append(item)
+    return grouped
 
 
 def settlements(db, day=None):
@@ -166,8 +213,10 @@ def settlements(db, day=None):
             by_sid.setdefault(item["session_id"], []).append({
                 "name": item["name"], "quantity": item["quantity"], "price_fen": item["price_fen"]
             })
+        traces_by_sid = ai_traces_for_sessions(db, ids)
         for r in rows:
             r["items"] = by_sid.get(r["session_id"], [])
+            r["ai_traces"] = traces_by_sid.get(r["session_id"], [])
     summary = {
         "closed_count": len(rows),
         "paid_count": sum(1 for r in rows if r["payable_fen"] > 0),

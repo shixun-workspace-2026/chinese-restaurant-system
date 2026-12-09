@@ -22,6 +22,7 @@ const error = ref('')
 const busy = ref(false)
 const notice = ref('')
 const showCartPreview = ref(false)
+const confirmClearDraft = ref(false)
 
 const cuisine = ref(typeof route.query.cuisine === 'string' ? route.query.cuisine : '')
 const category = ref(typeof route.query.cat === 'string' ? route.query.cat : '')
@@ -227,7 +228,11 @@ onMounted(() => {
           </div>
         </div>
         <div class="row between wrap">
-          <button type="button" class="link" :disabled="busy" @click="clearMenuDraft">清空草稿</button>
+          <div v-if="confirmClearDraft" class="row wrap">
+            <button type="button" class="primary small" :disabled="busy" @click="confirmClearDraft = false; clearMenuDraft()">确认清空</button>
+            <button type="button" class="secondary small" :disabled="busy" @click="confirmClearDraft = false">取消</button>
+          </div>
+          <button v-else type="button" class="link" :disabled="busy" @click="confirmClearDraft = true">清空草稿</button>
           <RouterLink to="/order?panel=cart" class="site-cta">前往确认送厨 ↗</RouterLink>
         </div>
       </div>

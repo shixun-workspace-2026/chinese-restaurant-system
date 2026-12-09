@@ -31,7 +31,7 @@ onBeforeUnmount(() => window.removeEventListener('scroll', onScroll))
     </button>
     <RouterLink to="/menu" class="dock-btn" title="菜系筛选">
       <span class="dock-icon">菜</span>
-      <small>八大菜系</small>
+      <small>九大菜系</small>
     </RouterLink>
     <RouterLink to="/login" class="dock-btn" title="会员中心">
       <span class="dock-icon">会</span>

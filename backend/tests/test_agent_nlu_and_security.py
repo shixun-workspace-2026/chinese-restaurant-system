@@ -1,11 +1,22 @@
 import json
 import logging
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
 from app.core.logging import JsonLogFormatter
+from app.core.security import staff_tier, verify_staff_manager
 from app.services.agent.config import _valid_model_config
-from app.services.agent.nlu_zh import extract_dish_changes
+from app.services.agent.nlu_zh import (
+    CLEAR_CONFIRM_EXPLICIT_RE,
+    CLEAR_DRAFT_INTENT_RE,
+    boundary_reply,
+    encode,
+    extract_dish_changes,
+)
+from app.services.agent_reads import _format_evidence_answer
 
 
 def _sample_dishes():
@@ -87,3 +98,75 @@ class AgentNluAndSecurityTest(unittest.TestCase):
         self.assertEqual(parsed["model"], "deepseek-chat")
         self.assertEqual(parsed["latency_ms"], 420)
         self.assertIn("ts", parsed)
+
+    def test_encode_converts_decimal_numbers_without_string_coercion(self):
+        dumped = encode({"version_no": Decimal("2"), "price": Decimal("12.50")})
+        parsed = json.loads(dumped)
+        self.assertEqual(parsed["version_no"], 2)
+        self.assertIsInstance(parsed["version_no"], int)
+        self.assertEqual(parsed["price"], 12.5)
+        self.assertIsInstance(parsed["price"], float)
+
+    def test_boundary_and_clear_confirmation_guards(self):
+        self.assertIsNotNone(CLEAR_DRAFT_INTENT_RE.search("帮我清空草稿"))
+        self.assertIsNone(CLEAR_CONFIRM_EXPLICIT_RE.search("帮我清空草稿"))
+        self.assertIsNotNone(CLEAR_CONFIRM_EXPLICIT_RE.search("确认清空草稿"))
+
+        esc = boundary_reply("你们这里可以免费停车吗，有Wi-Fi吗？")
+        self.assertIsNotNone(esc)
+        self.assertEqual(esc[0], "AI_ESCALATION")
+        self.assertIn("前厅", esc[2])
+        for store_q in ("有包间吗", "店在哪里", "支持支付宝吗"):
+            store_esc = boundary_reply(store_q)
+            self.assertIsNotNone(store_esc, store_q)
+            self.assertEqual(store_esc[0], "AI_ESCALATION", store_q)
+
+        ref = boundary_reply("帮我查一下明天北京天气并写一段Python代码")
+        self.assertIsNotNone(ref)
+        self.assertEqual(ref[0], "AI_REFUSAL")
+        self.assertIn("点餐", ref[2])
+        movie_ref = boundary_reply("推荐一部电影")
+        self.assertIsNotNone(movie_ref)
+        self.assertEqual(movie_ref[0], "AI_REFUSAL")
+
+        self.assertIsNone(boundary_reply("龙井虾仁里面有花生吗？", has_dish_mentions=True))
+        self.assertIsNone(boundary_reply("可以开发票吗"))
+
+    def test_staff_tier_and_manager_guard(self):
+        self.assertEqual(staff_tier({"role": "STAFF", "username": "staff2"}), "CLERK")
+        self.assertEqual(staff_tier({"role": "STAFF", "username": "staff"}), "MANAGER")
+        with patch("app.core.security.verify_account", return_value={"id": 2, "username": "staff2", "role": "STAFF"}):
+            with self.assertRaises(HTTPException) as ctx:
+                verify_staff_manager("Bearer demo")
+            self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(ctx.exception.detail["code"], "STAFF_MANAGER_REQUIRED")
+        with patch("app.core.security.verify_account", return_value={"id": 1, "username": "staff", "role": "STAFF"}):
+            acct = verify_staff_manager("Bearer demo")
+            self.assertEqual(acct["username"], "staff")
+
+    def test_format_evidence_answer_surfaces_verified_and_pending_states(self):
+        verified_msg = _format_evidence_answer(
+            "西湖醋鱼",
+            {
+                "status": "VERIFIED",
+                "ingredients": [{"name": "草鱼"}, {"name": "镇江香醋"}],
+                "allergens": ["淡水鱼"],
+                "lots": [{"lot_code": "LOT-01", "origin_label": "千岛湖", "received_on": "2026-12-06"}],
+                "evidence": [{"evidence_ref": "REC-01"}],
+                "ingredient_notes": [{"label": "花生", "presence": "NO_LISTED_INGREDIENT"}],
+            },
+        )
+        self.assertIn("西湖醋鱼", verified_msg)
+        self.assertIn("LOT-01", verified_msg)
+        self.assertIn("淡水鱼", verified_msg)
+        self.assertIn("配方未列", verified_msg)
+
+        pending_msg = _format_evidence_answer("新品测试", {"status": "PENDING", "ingredients": [], "allergens": []})
+        self.assertIn("未登记", pending_msg)
+
+    def test_compound_swap_and_note_extraction_from_sample_dishes(self):
+        changes = extract_dish_changes("把宫保鸡丁换成白切鸡，备注分开盛放", _sample_dishes(), [], {8: 1})
+        by_id = {c["dish_id"]: c for c in changes}
+        self.assertEqual(by_id[8]["action"], "remove")
+        self.assertEqual(by_id[11]["action"], "add")
+        self.assertIn("分开盛放", by_id[11]["note"])

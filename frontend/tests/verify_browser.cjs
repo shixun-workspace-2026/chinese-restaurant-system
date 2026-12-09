@@ -156,7 +156,7 @@ async function run(){
     await signInMember(desktop);
     await button(desktop,"退出登录").click();
     await desktop.goto(base+"/order");
-    await desktop.getByText("DEMO-FLOOR").waitFor();
+    await desktop.getByRole("link",{name:/DEMO-FLOOR/}).waitFor();
     await desktop.locator(".conversation-head").getByRole("button",{name:"开始点餐",exact:true}).click();
     await entryReady(desktop);
     await button(desktop,"绑定手机号").click();
@@ -165,7 +165,7 @@ async function run(){
     await desktop.getByText("手机号已绑定本餐。",{exact:true}).waitFor();
 
     await front.goto(base+"/staff");
-    await front.getByText("staff2").waitFor();
+    await front.getByText(/staff2/).first().waitFor();
     await login(front,"/staff","staff");
     await front.screenshot({path:join(folder,"staff-after-login.png")});
     assert.equal(await front.locator(".site-nav").count(),0);
@@ -264,6 +264,13 @@ async function run(){
     await mobile.locator(".composer-draft-expanded").waitFor();
     await mobile.locator(".composer-draft-bar .draft-toggle").click();
     await chat(mobile,"清空草稿");
+    await mobile.getByRole("region",{name:"餐单结果"}).last().getByText(chosen+" × 2",{exact:true}).waitFor();
+    const [confirmClear]=await Promise.all([
+      mobile.waitForResponse(r=>r.url().endsWith("/guest/assistant/stream") && r.request().method()==="POST"),
+      mobile.getByRole("button",{name:"确认清空草稿",exact:true}).last().click(),
+    ]);
+    assert.ok(confirmClear.ok(),"Confirm clear failed");
+    await confirmClear.finished();
     await chat(mobile,"撤销刚才的操作");
     const draftEffect=mobile.getByRole("region",{name:"餐单结果"}).last();
     await draftEffect.getByText(chosen+" × 2",{exact:true}).waitFor();
@@ -365,6 +372,50 @@ async function run(){
     await desktop.locator(".rail-rate").filter({hasText:/8\.8\s*折|7\.9\s*折/}).waitFor();
     await desktop.getByRole("dialog").waitFor({state:"hidden"});
     await desktop.screenshot({path:join(folder,"member-entry.png")});
+
+    // Verify GlobalCartDrawer submit sends required request_id (no 422) from /menu
+    await desktop.goto(base+"/menu");
+    await desktop.getByLabel("搜索菜名").fill("无糖乌龙茶");
+    await desktop.getByRole("heading",{name:"无糖乌龙茶",exact:true}).waitFor();
+    const [menuDraft]=await Promise.all([
+      desktop.waitForResponse(r=>r.url().endsWith("/guest/draft") && r.request().method()==="PUT"),
+      desktop.locator(".dish-card button").filter({hasText:/^加菜$|选择这道|＋/}).first().click(),
+    ]);
+    assert.equal(menuDraft.status(),200);
+    await desktop.locator(".nav-cart-pill").click();
+    const globalCart=desktop.locator(".global-cart-drawer");
+    await globalCart.waitFor();
+    const [drawerSubmit]=await Promise.all([
+      desktop.waitForResponse(r=>r.url().endsWith("/guest/orders") && r.request().method()==="POST"),
+      globalCart.getByRole("button",{name:"立即提交下单",exact:true}).click(),
+    ]);
+    assert.equal(drawerSubmit.status(),200);
+    await desktop.locator(".gcart-close").click();
+
+    // Verify 390px mobile /kitchen and /staff (staff manager + staff2 clerk RBAC hiding)
+    const kitchenMobile=await page(390,844);
+    await login(kitchenMobile,"/kitchen","kitchen");
+    await button(kitchenMobile,"全部档口").waitFor();
+    await noOverflow(kitchenMobile,390);
+    await kitchenMobile.close();
+
+    const staffMobile=await page(390,844);
+    await login(staffMobile,"/staff","staff2");
+    await staffMobile.getByText(/前厅协作（staff2）/).waitFor();
+    assert.equal(await button(staffMobile,"菜单与供餐").count(),0);
+    assert.equal(await button(staffMobile,"营收账单").count(),0);
+    assert.equal(await button(staffMobile,"AI 引擎配置").count(),0);
+    assert.equal(await button(staffMobile,"重置演示场景").count(),0);
+    await noOverflow(staffMobile,390);
+    await button(staffMobile,"退出").click();
+    await staffMobile.getByLabel("账号",{exact:true}).fill("staff");
+    await staffMobile.getByLabel("密码",{exact:true}).fill(process.env.DEMO_ACCOUNT_PASSWORD || "table-demo-2026");
+    await button(staffMobile,"登录").click();
+    await staffMobile.getByText(/前厅主管（staff）/).waitFor();
+    assert.equal(await button(staffMobile,"AI 引擎配置").count(),1);
+    await noOverflow(staffMobile,390);
+    await staffMobile.close();
+
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({mobile_width:390,desktop_width:1440,featured_dishes:5,cuisines:9,kitchen_visibility_ms:delay,errors:0}));
   } catch (err) {

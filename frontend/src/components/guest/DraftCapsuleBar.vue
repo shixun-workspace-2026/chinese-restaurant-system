@@ -23,9 +23,17 @@ const emit = defineEmits<{
 }>()
 
 const draftExpanded = ref(false)
+const confirmingSubmit = ref(false)
 const editingNoteDishId = ref<number | null>(null)
 const editingNoteText = ref('')
 
+function requestSubmitConfirm() {
+  confirmingSubmit.value = true
+}
+function confirmAndSubmit() {
+  confirmingSubmit.value = false
+  emit('submitOrder')
+}
 function startEditNote(item: Item) {
   editingNoteDishId.value = item.dish_id
   editingNoteText.value = stripNotePrefixes(item.preparation_note)
@@ -64,7 +72,13 @@ function saveNote(dishId: number) {
             {{ draftExpanded ? '收起明细 ▲' : '改份数/备注 ▾' }}
           </button>
           <button type="button" class="draft-cta pale" :disabled="busy" @click="emit('ask', '帮我核对餐单，准备下单')">AI核对</button>
-          <button v-if="draftCanSubmit" type="button" class="draft-cta" :disabled="busy" @click="emit('submitOrder')">一键送厨</button>
+          <template v-if="draftCanSubmit">
+            <template v-if="confirmingSubmit">
+              <button type="button" class="draft-cta" :disabled="busy" @click="confirmAndSubmit">立即送厨</button>
+              <button type="button" class="draft-toggle" :disabled="busy" @click="confirmingSubmit = false">取消</button>
+            </template>
+            <button v-else type="button" class="draft-cta" :disabled="busy" @click="requestSubmitConfirm">一键送厨</button>
+          </template>
           <button v-else type="button" class="draft-cta warn" :disabled="busy" @click="emit('openPanel', 'cart')">处理提醒</button>
         </template>
         <template v-else>

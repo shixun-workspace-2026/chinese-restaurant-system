@@ -81,7 +81,7 @@ function handleSearchBlur() {
     <div class="site-util">
       <div class="site-util-inner">
         <div class="util-links">
-          <span>一桌好菜 · 八大菜系时令现烹</span>
+          <span>一桌好菜 · 九大菜系时令现烹</span>
           <span class="util-sep">|</span>
           <span>周二全天 9 折 · 会员 8.8 折（周二 7.9 折）</span>
         </div>

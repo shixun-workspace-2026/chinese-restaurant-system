@@ -9,7 +9,7 @@ import StaffDialogs, { type ActionPromptData, type CheckoutModalData } from '../
 import StaffSettlementsPanel from '../../components/staff/StaffSettlementsPanel.vue'
 import StaffStockPanel from '../../components/staff/StaffStockPanel.vue'
 import { useCatalogStore } from '../../stores/catalog'
-import type { AgentConfigStatus, AgentTestResult, Dish, Flag, Item, SettlementsResponse, VisitState } from '../../types/restaurant'
+import type { AgentConfigStatus, AgentTestResult, Dish, Flag, Item, SettlementsResponse, StaffProfile, VisitState } from '../../types/restaurant'
 import { discountName, discountRate, labels } from '../../types/restaurant'
 import '../../styles/ops.css'
 
@@ -56,6 +56,9 @@ const stockForm = ref({ quantity: 0, price: 0, listed: true })
 const recipe = ref({ ingredients: '', sauces: '', stocks: '', summary: '', reference: '', contains: [] as string[], checked: [] as string[], controlled: [] as string[] })
 const lot = ref({ ingredient: '', code: '', origin: '', label: '' })
 const showAudit = ref(false)
+const showAiTraces = ref(false)
+const staffProfile = ref<StaffProfile | null>(null)
+const isManager = computed(() => staffProfile.value?.staff_tier === 'MANAGER')
 const qr = ref<{ tableCode: string; sessionId: number; url: string; image: string } | null>(null)
 const qrFeedback = ref('')
 const checkout = ref<CheckoutModalData | null>(null)
@@ -118,11 +121,18 @@ async function connectStaffStream() {
 async function refreshTablesOnly() {
   tables.value = await staffApi<Table[]>('/tables')
 }
+async function loadStaffProfile() {
+  if (!token.value) return
+  staffProfile.value = await api<StaffProfile>('/auth/me', { token: token.value })
+}
 async function refresh() {
+  if (!staffProfile.value) await loadStaffProfile()
+  if (staffProfile.value && !isManager.value && section.value !== 'floor') section.value = 'floor'
   await refreshTablesOnly()
   if (qr.value && !tables.value.some((t) => t.session_id === qr.value?.sessionId)) qr.value = null
-  if (selected.value && tables.value.some((t) => t.session_id === selected.value)) state.value = await staffApi<VisitState & { audit: Audit[] }>('/visits/' + selected.value)
-  else {
+  if (selected.value && tables.value.some((t) => t.session_id === selected.value)) {
+    state.value = await staffApi<VisitState & { audit: Audit[] }>('/visits/' + selected.value)
+  } else {
     selected.value = null
     state.value = null
   }
@@ -211,6 +221,11 @@ async function disableAiConfig() {
 async function openInitialSection() {
   if (!token.value) return
   const target = typeof route.query.section === 'string' ? route.query.section : ''
+  if (!target) return
+  if (!isManager.value) {
+    notice.value = '当前为前厅协作岗，仅支持餐桌与服务处理'
+    return
+  }
   if (target === 'ai') await openAiConfig()
   else if (target === 'stock') await openStock()
   else if (target === 'settlements') await openSettlements()
@@ -280,6 +295,9 @@ function signOut() {
   if (token.value) void api('/auth/logout', { method: 'POST', token: token.value }).catch(() => {})
   token.value = ''
   localStorage.removeItem('restaurantStaff')
+  staffProfile.value = null
+  showAiTraces.value = false
+  section.value = 'floor'
   tables.value = []
   state.value = null
   settlementData.value = null
@@ -520,7 +538,9 @@ onUnmounted(() => {
       <div>
         <p class="ops-caption">门店运营</p>
         <h1>前厅工作台</h1>
-        <p v-if="token" class="ops-subhead">开台、桌边服务与核单</p>
+        <p v-if="token" class="ops-subhead">
+          <template v-if="staffProfile">{{ isManager ? '前厅主管' : '前厅协作' }}（{{ staffProfile.username }}）· </template>开台、桌边服务与核单
+        </p>
       </div>
       <div class="ops-header-actions">
         <nav class="ops-nav-links" aria-label="三端切换">
@@ -529,7 +549,7 @@ onUnmounted(() => {
           <RouterLink to="/kitchen">后厨看板</RouterLink>
         </nav>
         <span v-if="token && state" class="ops-date">{{ state.visit.business_date }}</span>
-        <button v-if="token && isDemo" type="button" class="ops-ghost" :disabled="busy" @click="resetDemoScene">重置演示场景</button>
+        <button v-if="token && isDemo && isManager" type="button" class="ops-ghost" :disabled="busy" @click="resetDemoScene">重置演示场景</button>
         <button v-if="token" type="button" class="ops-ghost" @click="signOut">退出</button>
       </div>
     </header>
@@ -542,9 +562,9 @@ onUnmounted(() => {
       <div class="ops-command">
         <nav class="ops-switch" aria-label="前厅功能">
           <button :aria-pressed="section==='floor'" @click="section='floor';run(refresh)">餐桌与服务</button>
-          <button :aria-pressed="section==='stock'" @click="openStock">菜单与供餐</button>
-          <button :aria-pressed="section==='settlements'" @click="openSettlements">营收账单</button>
-          <button :aria-pressed="section==='ai'" @click="openAiConfig">AI 引擎配置</button>
+          <button v-if="isManager" :aria-pressed="section==='stock'" @click="openStock">菜单与供餐</button>
+          <button v-if="isManager" :aria-pressed="section==='settlements'" @click="openSettlements">营收账单</button>
+          <button v-if="isManager" :aria-pressed="section==='ai'" @click="openAiConfig">AI 引擎配置</button>
         </nav>
         <dl class="ops-metrics" aria-label="堂食概况">
           <div><dt>用餐中</dt><dd>{{ diningCount }}</dd></div>
@@ -634,11 +654,11 @@ onUnmounted(() => {
                   <div class="ops-item-actions">
                     <span>{{ money(i.price_fen*i.quantity) }}</span>
                     <button v-if="b.status==='CONFIRMED'&&i.kitchen_state==='READY'" class="primary small" :disabled="busy" @click="updateItem(i,'serve')">已送达</button>
-                    <button v-if="b.status==='CONFIRMED'&&i.kitchen_state==='QUEUED'" class="link" :disabled="busy" @click="updateItem(i,'cancel')">撤销</button>
-                    <button v-if="b.status==='CONFIRMED'&&['COOKING','READY'].includes(i.kitchen_state)" class="link" :disabled="busy" @click="updateItem(i,'abort')">终止出品</button>
+                    <button v-if="isManager&&b.status==='CONFIRMED'&&i.kitchen_state==='QUEUED'" class="link" :disabled="busy" @click="updateItem(i,'cancel')">撤销</button>
+                    <button v-if="isManager&&b.status==='CONFIRMED'&&['COOKING','READY'].includes(i.kitchen_state)" class="link" :disabled="busy" @click="updateItem(i,'abort')">终止出品</button>
                   </div>
                 </div>
-                <button v-if="b.status==='SUBMITTED'" class="primary small" :disabled="busy" @click="confirm(b.id)">处理旧单并送厨房</button>
+                <button v-if="isManager&&b.status==='SUBMITTED'" class="primary small" :disabled="busy" @click="confirm(b.id)">处理旧单并送厨房</button>
               </article>
             </section>
             <section class="ops-service-board" aria-label="桌边服务">
@@ -659,7 +679,8 @@ onUnmounted(() => {
           <footer class="ops-receipt-actions">
             <a v-if="selectedInviteUrl" :href="selectedInviteUrl" target="_blank" rel="noopener noreferrer" class="secondary">打开该桌点餐页 ↗</a>
             <button class="secondary" :aria-expanded="showAudit" @click="showAudit=!showAudit">审计记录</button>
-            <button class="primary" :disabled="busy" @click="openCheckout">核单关台</button>
+            <button class="secondary" :aria-expanded="showAiTraces" @click="showAiTraces=!showAiTraces">AI 调用依据</button>
+            <button v-if="isManager" class="primary" :disabled="busy" @click="openCheckout">核单关台</button>
           </footer>
           <div v-if="showAudit" class="ops-audit">
             <p v-if="!state.audit.length" class="ops-empty">暂无审计记录。</p>
@@ -667,11 +688,17 @@ onUnmounted(() => {
               <time>{{ event.happened_at }}</time><b>{{ event.event_code }}</b><span>{{ event.actor || '顾客' }}</span>
             </p>
           </div>
+          <div v-if="showAiTraces" class="ops-audit">
+            <p v-if="!state.ai_traces?.length" class="ops-empty">暂无 AI 调用或依据核验记录（对话原文已脱敏留痕）。</p>
+            <p v-for="(trace,index) in state.ai_traces || []" :key="index">
+              <time>{{ trace.happened_at }}</time><b>{{ trace.label }}</b><span>{{ trace.dish_name || trace.evidence_ref || trace.event_code }}</span>
+            </p>
+          </div>
         </section>
       </div>
 
       <StaffStockPanel
-        v-else-if="section==='stock'"
+        v-else-if="isManager&&section==='stock'"
         v-model:search="search"
         v-model:stock-category="stockCategory"
         v-model:stock-filter="stockFilter"
@@ -689,10 +716,10 @@ onUnmounted(() => {
         @save-recipe="saveRecipe"
       />
 
-      <StaffSettlementsPanel v-else-if="section==='settlements'" :settlement-data="settlementData" />
+      <StaffSettlementsPanel v-else-if="isManager&&section==='settlements'" :settlement-data="settlementData" />
 
       <StaffAiConfigPanel
-        v-else-if="section==='ai'"
+        v-else-if="isManager&&section==='ai'"
         ref="aiPanelRef"
         v-model="aiForm"
         :ai-status="aiStatus"

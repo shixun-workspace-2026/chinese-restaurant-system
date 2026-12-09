@@ -16,6 +16,7 @@ from app.db import all_rows, one, transaction
 from app.schemas.contracts import VisitSettings
 from app.services import events as live_events
 from app.services.menu import evidence_topic, menu_rows, recommendation_context, settings, update_settings, visit
+from app.services.orders import audit as audit_log
 from app.services.orders import visit_state
 from app.services.tastes import SPOKEN, catalog, groups_for_ids
 
@@ -24,10 +25,13 @@ from .llm_client import model_request as _default_model_request
 from .nlu_zh import (
     ALL_RECOMMENDED,
     ARRIVAL,
+    CLEAR_CONFIRM_EXPLICIT_RE,
+    CLEAR_DRAFT_INTENT_RE,
     CLEAR_EXCLUSION,
     CUISINE_ALIASES,
     DECREMENT_PHRASE,
     DRAFT_UNDO_PHRASE,
+    NOTE_CUE_RE,
     ORDINAL,
     REMOVAL_PATTERNS,
     REMOVAL_PHRASE,
@@ -36,6 +40,7 @@ from .nlu_zh import (
     TAIL_ORDINAL,
     TASTE_PATTERN,
     asks_extra,
+    boundary_reply,
     encode,
     extract_dish_changes,
     extract_modifier_cues,
@@ -310,7 +315,71 @@ def _clarify_selection(root, matches, effects):
     return f"菜单里有几道「{root}」风味菜品（{names}），您更想点哪一道？可直接点击下方菜卡加入餐单，或说「选第1道」。"
 
 
-def fallback(text, dishes, candidates, call, state=None, effects=None):
+def _resolve_evidence_dish(text, ev_clause, dishes, candidates, state, active_plan=None, exclude_dish_id=None):
+    """Resolve the dish referenced by an evidence/recipe/stock question across mentions, draft, active plan, or candidates."""
+    by_id = {d["id"]: d for d in dishes}
+    clause_mentions = [m[2] for m in find_dish_mentions(ev_clause, dishes)]
+    if clause_mentions:
+        return next((d for d in clause_mentions if d["id"] != exclude_dish_id), clause_mentions[0])
+    if "汤" in ev_clause:
+        soup_pools = [
+            *(d for i in (state or {}).get("draft", {}).get("items", []) if (d := by_id.get(i["dish_id"]))),
+            *(d for i in (active_plan or {}).get("items", []) if (d := by_id.get(i.get("dish_id")))),
+            *candidates,
+        ]
+        soup_dish = next(
+            (d for d in soup_pools if d["id"] != exclude_dish_id and (d.get("menu_category") == "SOUP" or d.get("meal_slot") == "SOUP" or "汤" in d["name"])),
+            None,
+        )
+        if soup_dish:
+            return soup_dish
+    ev_positions = resolve_ordinal_positions(ev_clause, len(candidates))
+    if ev_positions and len(ev_positions) == 1:
+        return candidates[ev_positions[0] - 1]
+    if len(candidates) == 1 and any(w in ev_clause for w in ("这道", "刚才")):
+        return candidates[0]
+    all_mentions = [m[2] for m in find_dish_mentions(text, dishes)]
+    if all_mentions and ev_clause == text:
+        return next((d for d in all_mentions if d["id"] != exclude_dish_id), all_mentions[0])
+    return None
+
+
+def _record_ai_audit(db, sid, mode, effects, extra_notes=()):
+    """Record anonymized AI tool & evidence invocation traces into audit_event without customer chat PII."""
+    logged = False
+    for effect in effects:
+        tool = effect.get("tool")
+        if not tool or tool == "_input_checkpoint":
+            continue
+        res = effect.get("result")
+        object_kind, object_id, reason = "meal_session", sid, mode[:40]
+        if tool == "search_evidence" and isinstance(res, dict):
+            object_kind = "dish"
+            object_id = int((res.get("dish") or {}).get("id") or sid)
+            ev_list = res.get("evidence") or []
+            ref = next((item.get("evidence_ref") for item in ev_list if isinstance(item, dict) and item.get("evidence_ref")), None)
+            reason = str(ref or res.get("status") or mode)[:40]
+        elif tool == "search_menu":
+            rows = res if isinstance(res, list) else []
+            if rows and isinstance(rows[0], dict) and rows[0].get("id"):
+                object_kind = "dish"
+                object_id = int(rows[0]["id"])
+            reason = f"{len(rows)}items:{mode}"[:40]
+        elif tool == "recommend_table" and isinstance(res, dict):
+            reason = f"{res.get('status', 'OK')}:{mode}"[:40]
+        elif tool == "suggest_service" and isinstance(res, dict):
+            reason = str(res.get("request_kind") or mode)[:40]
+        elif tool == "confirm_action" and isinstance(res, dict):
+            reason = str(res.get("action") or mode)[:40]
+        audit_log(db, sid, None, f"AI_{tool.upper()}"[:48], object_kind, object_id, reason)
+        logged = True
+    for ev_code, obj_kind, obj_id, reason in extra_notes:
+        audit_log(db, sid, None, ev_code[:48], obj_kind, int(obj_id or sid), str(reason)[:40])
+        logged = True
+    return logged
+
+
+def fallback(text, dishes, candidates, call, state=None, effects=None, active_plan=None, clear_intent=False, clear_confirmed=False, audit_notes=None):
     mentions = find_dish_mentions(text, dishes)
     dish = mentions[0][2] if mentions else None
     positions = resolve_ordinal_positions(text, len(candidates))
@@ -319,48 +388,121 @@ def fallback(text, dishes, candidates, call, state=None, effects=None):
         dish = candidates[positions[0] - 1]
     elif not dish and len(candidates) == 1 and any(word in text for word in ("这道", "刚才")):
         dish = candidates[0]
-    service = next((name for name in ("加水", "公筷", "儿童椅", "催菜") if name in text), None)
+    service = next(
+        (
+            label
+            for pat, label in (
+                (r"加水|加[点些]?水|倒[点些]?水|添[点些]?水|来壶水|加热水|加温水", "加水"),
+                (r"公筷", "公筷"),
+                (r"儿童椅|宝宝椅", "儿童椅"),
+                (r"催菜|催一下", "催菜"),
+            )
+            if re.search(pat, text)
+        ),
+        None,
+    )
     if service:
         return call("suggest_service", {"service": service})["text"]
     if any(w in text for w in ("上菜了", "进度", "做好了吗", "上了吗", "上了哪些", "还有什么没上")):
         return call("meal_status", {})["text"]
-    if (evidence_topic(text) or (dish and re.search(r"含|有.*吗", text))) and not re.search(r"能点吗|可以点吗|还能|照常|提醒|备注|确认|对比|比较|区别", text):
-        if not dish:
-            return "想查哪道菜的配料或来源？"
-        return call("search_evidence", {"dish_id": dish["id"], "question": text[:160]})["text"]
-    if REVERT_PREF.search(text):
-        return "当前还没有可撤回的口味或偏好修改。"
-    if re.search(r"清空(?:草稿|餐单|点餐|购物|全部)?|清除(?:草稿|餐单)|重置(?:草稿|餐单)", text) and not re.search(r"口味|忌口|过敏", text):
-        return call("edit_draft", {"changes": [{"action": "clear"}]})["text"]
-    if DRAFT_UNDO_PHRASE.search(text):
-        return call("edit_draft", {"changes": [{"action": "undo"}]})["text"]
+
     draft_items = (state or {}).get("draft", {}).get("items", [])
     draft_quantities = {i["dish_id"]: i["quantity"] for i in draft_items}
+    by_id = {d["id"]: d for d in dishes}
+    has_swap = bool("换" in text and not re.search(r"换一批|换几道|再换|换(?:成|成大|小)份|换(?:成)?(?:热饮|常温|少冰)", text))
+    ev_clauses = [
+        c.strip()
+        for c in re.split(r"[，。！？；,!;]+", text)
+        if c.strip() and (evidence_topic(c) or re.search(r"含.*吗|用什么汤底|什么汤底", c))
+    ]
+    if not ev_clauses and (evidence_topic(text) or (dish and re.search(r"含|有.*吗", text))):
+        ev_clauses = [text]
+
+    if has_swap and (dish or positions):
+        swap_target = dish
+        if positions and len(positions) == 1:
+            pos_idx = positions[0] - 1
+            if (not swap_target or swap_target["id"] not in draft_quantities) and 0 <= pos_idx < len(draft_items):
+                swap_target = by_id.get(draft_items[pos_idx]["dish_id"]) or swap_target
+            elif not swap_target and 0 <= pos_idx < len(candidates):
+                swap_target = candidates[pos_idx]
+        swap_text = ""
+        if swap_target and swap_target["id"] in draft_quantities:
+            replacement = None
+            if target := re.search(r"换(?:成|为)(.*?)(?:[，。！？；]|$)", text):
+                before_m = find_dish_mentions(text[: target.start()], dishes)
+                after_m = find_dish_mentions(target[1], dishes)
+                old = before_m[0][2] if before_m else None
+                new = after_m[0][2] if after_m else None
+                if old and old["id"] in draft_quantities:
+                    swap_target = old
+                replacement = new["id"] if new else None
+            swap_text = call(
+                "edit_draft",
+                {
+                    "changes": [
+                        {
+                            "action": "replace",
+                            "dish_id": swap_target["id"],
+                            "quantity": 1,
+                            "replacement_id": replacement,
+                            "prefer_light": any(w in text for w in ("淡", "不辣")),
+                        }
+                    ]
+                },
+            )["text"]
+        elif swap_target:
+            alt_search = call("search_menu", {"category": swap_target.get("menu_category", ""), "taste": "清淡" if any(w in text for w in ("淡", "不辣")) else "", "limit": 6})
+            alts = [r for r in (alt_search.get("result") or []) if r["id"] != swap_target["id"]]
+            alt = alts[0] if alts else None
+            swap_text = (
+                f"「{swap_target['name']}」暂未加入草稿；同菜位为您找到偏清淡的「{alt['name']}」（¥{alt['price_fen']/100:g}/{alt['serving_unit']}，余量 {alt['available_qty']}），可在下方卡片直接加菜。"
+                if alt
+                else "请先将要替换的菜品加入草稿，或让我为您按口味重新推荐。"
+            )
+        if ev_clauses:
+            ev_clause = ev_clauses[0]
+            ev_dish = _resolve_evidence_dish(text, ev_clause, dishes, candidates, state, active_plan, exclude_dish_id=swap_target["id"] if swap_target else None)
+            if ev_dish:
+                ev_text = call("search_evidence", {"dish_id": ev_dish["id"], "question": ev_clause[:160]})["text"]
+                return f"{swap_text}\n\n{ev_text}" if swap_text else ev_text
+            if swap_text:
+                return f"{swap_text}\n\n想查哪道汤或菜品的配料/汤底？请输入完整菜名。"
+        if swap_text:
+            return swap_text
+
+    if ev_clauses and not re.search(r"能点吗|可以点吗|还能|照常|提醒|备注|确认|对比|比较|区别", text):
+        ev_clause = ev_clauses[0]
+        ev_dish = _resolve_evidence_dish(text, ev_clause, dishes, candidates, state, active_plan) or dish
+        if not ev_dish:
+            if re.search(r"鱼|虾|蟹|鸡|鸭|鹅|猪|牛|羊|肉|豆腐|汤|面|饭|菜|蛋", text):
+                return "今日在售菜单暂未收录您询问的菜品，暂无对应配方或溯源记录；如想查菜单中其他菜品，请输入完整菜名或联系前厅工作人员核实。"
+            return "想查哪道菜的配料或来源？可以输入完整菜名。"
+        return call("search_evidence", {"dish_id": ev_dish["id"], "question": ev_clause[:160]})["text"]
+
+    if REVERT_PREF.search(text):
+        return "当前还没有可撤回的口味或偏好修改。"
+
+    has_clear = clear_intent or (bool(CLEAR_DRAFT_INTENT_RE.search(text)) and not re.search(r"口味|忌口|过敏", text))
+    is_clear_confirmed = clear_confirmed or bool(CLEAR_CONFIRM_EXPLICIT_RE.search(text))
+    if has_clear:
+        if is_clear_confirmed:
+            return call("edit_draft", {"changes": [{"action": "clear"}]})["text"]
+        if not draft_items:
+            return "当前待下单草稿还是空的，无需清空。"
+        total_qty = sum(i["quantity"] for i in draft_items)
+        names = "、".join(i["name"] for i in draft_items[:4]) + (" 等" if len(draft_items) > 4 else "")
+        if effects is not None:
+            effects.append({
+                "tool": "confirm_action",
+                "result": {"action": "clear_draft", "count": total_qty, "names": [i["name"] for i in draft_items[:4]]},
+            })
+        return f"本桌待下单草稿现有 {total_qty} 份菜品（{names}），清空后将移除未下单菜品（仍可通过「撤销」恢复上一步）。请点击「确认清空草稿」或回复「确认清空草稿」执行。"
+
+    if DRAFT_UNDO_PHRASE.search(text):
+        return call("edit_draft", {"changes": [{"action": "undo"}]})["text"]
     last_draft_dish_id = draft_items[-1]["dish_id"] if draft_items else None
     removal_trigger = bool(REMOVAL_PHRASE.search(text))
-    if dish and "换" in text and not re.search(r"换一批|换几道|再换|换(?:成|成大|小)份|换(?:成)?(?:热饮|常温|少冰)", text):
-        replacement = None
-        if target := re.search(r"换(?:成|为)(.*)", text):
-            before_m = find_dish_mentions(text[: target.start()], dishes)
-            after_m = find_dish_mentions(target[1], dishes)
-            old = before_m[0][2] if before_m else None
-            new = after_m[0][2] if after_m else None
-            dish = old or dish
-            replacement = new["id"] if new else None
-        return call(
-            "edit_draft",
-            {
-                "changes": [
-                    {
-                        "action": "replace",
-                        "dish_id": dish["id"],
-                        "quantity": 1,
-                        "replacement_id": replacement,
-                        "prefer_light": any(w in text for w in ("淡", "不辣")),
-                    }
-                ]
-            },
-        )["text"]
     if batched := extract_dish_changes(text, dishes, candidates, draft_quantities, last_draft_dish_id=last_draft_dish_id):
         if len(batched) == 1 and batched[0]["action"] == "remove" and state and batched[0]["dish_id"] not in draft_quantities:
             target_dish = next((d for d in dishes if d["id"] == batched[0]["dish_id"]), dish)
@@ -444,6 +586,11 @@ def fallback(text, dishes, candidates, call, state=None, effects=None):
         return call("recommend_table", {"relax_restrictions": relax_flag})["text"]
     if answer := faq_reply(text, state):
         return answer
+    if bound := boundary_reply(text, bool(mentions)):
+        ev_code, reason_code, reply_msg = bound
+        if audit_notes is not None:
+            audit_notes.append((ev_code, "meal_session", (state or {}).get("visit", {}).get("id") or 0, reason_code))
+        return reply_msg
     return "你好，今天想吃点什么？说说人数和喜欢的口味，也可以直接告诉我想点哪道菜。"
 
 
@@ -466,6 +613,7 @@ def respond(identity, body, emit=lambda *_: None):
             if blocked_reply := check_prompt_injection(text):
                 reply = {"text": blocked_reply, "mode": "GUARD", "effects": []}
                 db.execute("UPDATE assistant_turn SET response_json=%s WHERE guest_id=%s AND request_id=%s", (encode(reply), *key))
+                audit_log(db, sid, None, "AI_GUARD", "meal_session", sid, "PROMPT_GUARD")
                 return reply
             dishes = menu_rows(db, session["business_date"], sid)
             saved_effects = load_json(row["effects_json"], [])
@@ -486,6 +634,7 @@ def respond(identity, body, emit=lambda *_: None):
             taste_names = {r["id"]: r["name"] for r in all_rows(db, "SELECT id,name FROM taste_tag")}
         prior = history(identity)
         effects = [e for e in saved_effects if e["tool"] != "_input_checkpoint"]
+        audit_notes = []
         candidates = next(
             (offered(row["reply"], context) for row in reversed(prior) if any(e["tool"] in {"recommend_table", "search_menu", "clarify_selection"} for e in row["reply"].get("effects", []))),
             [],
@@ -502,6 +651,16 @@ def respond(identity, body, emit=lambda *_: None):
         previous = draft_stack[-1] if draft_stack else None
         active_plan = last_plan(prior, context)
         actions = requested_actions(text)
+        pending_clear_confirm = bool(
+            prior
+            and any(
+                e.get("tool") == "confirm_action" and (e.get("result") or {}).get("action") == "clear_draft"
+                for e in prior[-1]["reply"].get("effects", [])
+            )
+        )
+        short_yes = bool(re.fullmatch(r"(?:确认|确定|是的|对|好|好的|好吧|嗯|行|清空|清空吧|清了吧)[。！! ]*", text))
+        clear_intent = bool(not actions and ((CLEAR_DRAFT_INTENT_RE.search(text) and not re.search(r"口味|忌口|过敏", text)) or (pending_clear_confirm and short_yes)))
+        clear_confirmed = bool(CLEAR_CONFIRM_EXPLICIT_RE.search(text) or (pending_clear_confirm and short_yes))
         more_options = bool(re.search(r"推荐|搭配|还有什么|有什么可选|对比|比较|介绍|照常", text))
         qa_turn = bool(re.search(r"特点|对比|比较|区别|哪个好|哪个不辣|哪道不辣|辣不辣|辣吗|什么味道|偏辣|怎么选|选哪个|能吃吗|可以吃吗|还能|含.*吗|在不在|还有吗|有没有|介绍|了解|先看看|多少钱|什么价|贵不贵", text))
         mentioned_dishes = find_dish_mentions(text, dishes)
@@ -510,13 +669,13 @@ def respond(identity, body, emit=lambda *_: None):
         note_mod_edit = bool(
             mentioned_dishes
             and any(m[2]["id"] in draft_dish_ids for m in mentioned_dishes)
-            and re.search(r"备注|要求|少油|少盐|免辣|微辣|免香菜|免葱|免蒜|分开盛放|热饮|大份|加煎蛋", text)
+            and ("备注" in text or "要求" in text or NOTE_CUE_RE.search(text) or extract_modifier_cues(text))
         )
         explicit_select_cmd = bool(
             has_dish_qty
             or note_mod_edit
             or re.search(
-                r"(?:放进|加入|加到|撤销|撤回|点错了|删掉|移除|去掉|换掉|退掉|退菜|不要了|清空|各[来要加点])|(?:帮我|请)?(?:来|点|加|减)[一二两俩三仨四五六七八九十0-9]*[份杯碗例笼道个]",
+                r"(?:放进|加入|加到|撤销|撤回|点错了|删掉|移除|去掉|换成|换为|改换|换掉|退掉|退菜|不要了|清空|各[来要加点])|(?:帮我|请)?(?:来|点|加|减)[一二两俩三仨四五六七八九十0-9]*[份杯碗例笼道个]",
                 text,
             )
         )
@@ -530,7 +689,8 @@ def respond(identity, body, emit=lambda *_: None):
             or (has_pos_ref and candidates and re.search(r"点|加|选|要|换|去掉|不要|减|删|[份杯碗例笼]|都要|只要|改成", text))
             or (candidates and ALL_RECOMMENDED.search(text))
             or DRAFT_UNDO_PHRASE.search(text)
-            or re.search(r"清空(?:草稿|餐单|点餐|购物|全部)?|清除(?:草稿|餐单)|重置(?:草稿|餐单)|刚刚加的|上一道|最后一道", text)
+            or clear_intent
+            or re.search(r"刚刚加的|上一道|最后一道", text)
         )
         missing_reference = bool(
             ((ordinal and number(ordinal[1]) > len(candidates)) or (TAIL_ORDINAL.search(text) and not candidates))
@@ -576,9 +736,23 @@ def respond(identity, body, emit=lambda *_: None):
                         args.clear_exclusions = False
                     if not any(args.model_dump().values()):
                         return {"text": "本轮未提供新条件，沿用当前设置。"}
-                if name == "edit_draft" and not any(w in text for w in ("点", "加", "放进", "换", "去掉", "不要", "撤销", "撤回", "来", "份", "杯", "碗", "笼", "改", "删", "减", "少点", "清空", "清除", "重置", "退", "都要", "备注", "只要", "确认", "仍要")):
-                    return {"text": "请顾客明确要修改哪道菜。"}
                 if name == "edit_draft":
+                    has_edit_cue = (
+                        any(
+                            w in text
+                            for w in (
+                                "点", "加", "放进", "换", "去掉", "不要", "撤销", "撤回", "来", "份", "杯", "碗", "笼",
+                                "改", "删", "减", "少点", "清空", "清除", "重置", "退", "都要", "备注", "要求", "只要",
+                                "确认", "确定", "仍要", "单独", "分开",
+                            )
+                        )
+                        or bool(NOTE_CUE_RE.search(text))
+                        or bool(extract_modifier_cues(text))
+                    )
+                    if not has_edit_cue:
+                        return {"text": "请顾客明确要修改哪道菜。"}
+                    if any(change.action == "clear" for change in args.changes) and not clear_confirmed:
+                        return {"text": "敏感操作拦截：清空整份草稿需顾客二次确认，请先说明草稿现有菜品数并请顾客回复「确认清空草稿」。"}
                     removal_only = bool(REMOVAL_PHRASE.search(text)) and not re.search(
                         r"加|再[点来要]|换成|改为|改点|顺便|多要|只要", text
                     )
@@ -627,19 +801,12 @@ def respond(identity, body, emit=lambda *_: None):
         budget_mentioned = bool(re.search(r"预算|人均|\d+\s*(?:元|块)", text))
         direct_plan = bool((guided and not budget_mentioned and (not attendance or ARRIVAL.search(text) or SET_PEOPLE.search(text))) or (re.search(r"换一批|再换几道", text) and not asks_extra(text)))
         direct_pick = bool(ordinal_positions and selecting and not actions and not re.search(r"同时|然后|以及|顺便", text) and not evidence_topic(text))
-        direct_rollback = bool(
-            not actions
-            and (
-                DRAFT_UNDO_PHRASE.search(text)
-                or (
-                    re.search(r"清空(?:草稿|餐单|点餐|购物|全部)?|清除(?:草稿|餐单)|重置(?:草稿|餐单)", text)
-                    and not re.search(r"口味|忌口|过敏", text)
-                )
-            )
-        )
+        direct_rollback = bool(not actions and (DRAFT_UNDO_PHRASE.search(text) or clear_intent))
         direct_clarify = bool(ambiguous_query and not ordinal_positions and not actions and not qa_turn and not evidence_topic(text))
         direct_category = bool(asks_extra(text) and not selecting and not guided and not actions and not qa_turn and not re.search(r"为什么|区别|对比|比较|怎么[搭配选]|好不好|建议", text) and not any(d["name"] in text for d in dishes) and not evidence_topic(text))
-        direct_action = bool((actions and not guided and not selecting) or direct_plan or direct_pick or direct_rollback or direct_clarify or direct_category)
+        direct_boundary = bool(boundary_reply(text, bool(mentioned_dishes)))
+        direct_service = bool(not guided and re.search(r"加水|加[点些]?水|倒[点些]?水|添[点些]?水|来壶水|加热水|加温水|公筷|儿童椅|宝宝椅|催菜|催一下", text))
+        direct_action = bool((actions and not guided and not selecting) or direct_plan or direct_pick or direct_rollback or direct_clarify or direct_category or direct_boundary or direct_service)
         if config and direct_action:
             mode = "TOOL"
         if config and not direct_action:
@@ -670,7 +837,7 @@ def respond(identity, body, emit=lambda *_: None):
             }
             messages.append({"role": "system", "content": "当前餐桌状态与按需召回菜单：" + encode(brief)})
             messages.append({"role": "user", "content": text})
-            deadline = monotonic() + 22
+            deadline = monotonic() + 30
             try:
                 for _ in range(5):
                     if monotonic() >= deadline:
@@ -700,14 +867,17 @@ def respond(identity, body, emit=lambda *_: None):
         if not answer and direct_clarify:
             answer = _clarify_selection(ambiguous_query[0], ambiguous_query[1], effects)
         if not answer and direct_rollback:
-            answer = fallback(text, dishes, candidates, call, state, effects)
+            answer = fallback(text, dishes, candidates, call, state, effects, active_plan=active_plan, clear_intent=clear_intent, clear_confirmed=clear_confirmed, audit_notes=audit_notes)
         if not answer and direct_plan:
             answer = call("recommend_table", {})["text"]
         if not answer:
-            answer = effects[-1]["text"] if effects else fallback(text, dishes, candidates, call, state, effects)
+            if selecting and not missing_reference and not any(e["tool"] in {"edit_draft", "apply_plan"} for e in effects):
+                answer = fallback(text, dishes, candidates, call, state, effects, active_plan=active_plan, clear_intent=clear_intent, clear_confirmed=clear_confirmed, audit_notes=audit_notes)
+            else:
+                answer = effects[-1]["text"] if effects else fallback(text, dishes, candidates, call, state, effects, active_plan=active_plan, clear_intent=clear_intent, clear_confirmed=clear_confirmed, audit_notes=audit_notes)
         elif selecting and not missing_reference and (not actions or actions == ["review_order"]) and not any(e["tool"] in {"edit_draft", "apply_plan"} for e in effects):
             if ordinal_positions or (candidates and ALL_RECOMMENDED.search(text)) or find_dish_mentions(text, dishes):
-                sync_msg = fallback(text, dishes, candidates, call, state, effects)
+                sync_msg = fallback(text, dishes, candidates, call, state, effects, active_plan=active_plan, clear_intent=clear_intent, clear_confirmed=clear_confirmed, audit_notes=audit_notes)
                 if mode != "MODEL" or not answer.strip():
                     answer = sync_msg
                 elif any(e["tool"] in {"edit_draft", "apply_plan"} for e in effects) and sync_msg:
@@ -721,10 +891,33 @@ def respond(identity, body, emit=lambda *_: None):
         category = requested_category(text)
         if category and not actions and not selecting and not effects:
             answer = call("search_menu", {"category": category})["text"]
-        if config and mode == "MODEL" and answer and not effects and not actions and not guided and not selecting and mentioned_dishes and not evidence_topic(text):
+        if (
+            config
+            and mode == "MODEL"
+            and answer
+            and not any(e["tool"] in {"search_menu", "recommend_table", "edit_draft", "apply_plan"} for e in effects)
+            and not actions
+            and not guided
+            and not selecting
+            and mentioned_dishes
+            and not evidence_topic(text)
+        ):
             call("search_menu", {"names": [m[2]["name"] for m in mentioned_dishes[:6]], "include_restricted": True, "limit": 6})
         if tool_error and not any(e["tool"] in {"edit_draft", "apply_plan"} for e in effects):
             answer = tool_error
+        edited_effect = next((e for e in reversed(effects) if e["tool"] == "edit_draft" and e.get("result")), None)
+        if mode == "MODEL" and edited_effect and len(mentioned_dishes) == 1 and has_dish_qty and not qa_turn:
+            md_id = mentioned_dishes[0][2]["id"]
+            actual_row = next((r for r in (edited_effect["result"].get("items") or []) if r["dish_id"] == md_id), None)
+            if actual_row:
+                qty = int(actual_row["quantity"])
+                qty_pat = (
+                    rf"(?:×\s*{qty}|{qty}\s*[份杯例碗笼道个]|两\s*[份杯例碗笼道个])"
+                    if qty == 2
+                    else rf"(?:×\s*{qty}|{qty}\s*[份杯例碗笼道个])"
+                )
+                if not re.search(qty_pat, answer) and edited_effect.get("text"):
+                    answer = edited_effect["text"]
         plan = next((e for e in reversed(effects) if e["tool"] == "recommend_table"), None)
         requires_plan = guided or bool(re.search(r"换一批|再换几道", text)) and not asks_extra(text)
         if (requires_plan and not plan) or (plan and any(e["tool"] == "set_preferences" for e in effects[effects.index(plan) + 1 :])):
@@ -743,12 +936,16 @@ def respond(identity, body, emit=lambda *_: None):
         )
         primary = latest_search if search_matches_mention else (plan or latest_search)
         effects = [e for e in effects if e["tool"] not in {"search_menu", "recommend_table"} or e is primary]
+        if not audit_notes:
+            if bound := boundary_reply(text, bool(mentioned_dishes)):
+                audit_notes.append((bound[0], "meal_session", sid, bound[1]))
         reply = {"text": answer, "mode": mode, "effects": effects}
         if effects:
             reply |= {"tool": effects[-1]["tool"], "result": effects[-1].get("result")}
         with transaction() as db:
             visit(db, sid, lock=True)
             db.execute("UPDATE assistant_turn SET response_json=%s WHERE guest_id=%s AND request_id=%s", (encode(reply), *key))
+            _record_ai_audit(db, sid, mode, effects, audit_notes)
         if marker.get("before_settings") or marker.get("is_pref_revert") or any(e["tool"] in {"set_preferences", "edit_draft", "apply_plan"} for e in effects):
             live_events.publish("visit", sid)
         return reply

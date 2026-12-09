@@ -5,7 +5,8 @@ import DraftCapsuleBar from '../../src/components/guest/DraftCapsuleBar.vue'
 import CheckoutLedgerCard from '../../src/components/guest/CheckoutLedgerCard.vue'
 import GuestSummaryRail from '../../src/components/guest/GuestSummaryRail.vue'
 import StaffAiConfigPanel from '../../src/components/staff/StaffAiConfigPanel.vue'
-import type { VisitState } from '../../src/types/restaurant'
+import StaffSettlementsPanel from '../../src/components/staff/StaffSettlementsPanel.vue'
+import { discountedFen, type VisitState } from '../../src/types/restaurant'
 
 const mockState: VisitState = {
   visit: {
@@ -77,6 +78,29 @@ describe('DraftCapsuleBar', () => {
     await wrapper.find('.draft-note-btn').trigger('click')
     const input = wrapper.find('.draft-note-edit input')
     expect((input.element as HTMLInputElement).value).toBe('少油')
+  })
+
+  it('requires two-step confirmation before emitting submit from draft bar', async () => {
+    const wrapper = mount(DraftCapsuleBar, {
+      props: {
+        state: mockState,
+        dishTotal: 2,
+        confirmedDishTotal: 0,
+        hasConfirmedOrder: false,
+        estimated: 8800,
+        draftCanSubmit: true,
+        busy: false,
+      },
+    })
+    const firstSubmit = wrapper.findAll('button').find((btn) => btn.text() === '一键送厨')
+    expect(firstSubmit?.exists()).toBe(true)
+    await firstSubmit!.trigger('click')
+    expect(wrapper.emitted('submitOrder')).toBeFalsy()
+    expect(wrapper.text()).toContain('立即送厨')
+    const confirmSubmit = wrapper.findAll('button').find((btn) => btn.text() === '立即送厨')
+    expect(confirmSubmit?.exists()).toBe(true)
+    await confirmSubmit!.trigger('click')
+    expect(wrapper.emitted('submitOrder')).toHaveLength(1)
   })
 })
 
@@ -161,5 +185,51 @@ describe('StaffAiConfigPanel', () => {
     expect(wrapper.text()).toContain('大模型在线 (deepseek-chat)')
     const pwd = wrapper.find('input[type="password"]')
     expect((pwd.element as HTMLInputElement).value).toBe('')
+  })
+})
+
+describe('StaffSettlementsPanel and billing parity', () => {
+  it('renders anonymized AI trace disclosure and matches backend integer rounding', () => {
+    expect(discountedFen(5800, 79)).toBe(4582)
+    expect(discountedFen(5800, 90)).toBe(5220)
+    const wrapper = mount(StaffSettlementsPanel, {
+      props: {
+        settlementData: {
+          business_date: '2026-12-07',
+          summary: { closed_count: 1, paid_count: 1, subtotal_fen: 5800, discount_fen: 1218, payable_fen: 4582 },
+          rows: [
+            {
+              session_id: 12,
+              table_code: 'T01',
+              display_name: '01 桌',
+              business_date: '2026-12-07',
+              guest_count: 2,
+              is_member: true,
+              opened_at: '2026-12-07T11:00:00',
+              closed_at: '2026-12-07T12:10:00',
+              subtotal_fen: 5800,
+              discount_fen: 1218,
+              payable_fen: 4582,
+              rate_percent: 79,
+              discount_kind: 'MEMBER_TUESDAY',
+              collected_by_name: 'staff',
+              items: [{ name: '白切鸡', quantity: 1, price_fen: 5800 }],
+              ai_traces: [
+                {
+                  event_code: 'AI_EVIDENCE_QUERY',
+                  label: '核验配料/溯源证据',
+                  dish_name: '白切鸡',
+                  evidence_ref: 'VERIFIED',
+                  happened_at: '2026-12-07T11:05:00',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    })
+    expect(wrapper.text()).toContain('本餐 AI 工具与依据轨迹（1 项 · 已脱敏）')
+    expect(wrapper.text()).toContain('核验配料/溯源证据')
+    expect(wrapper.text()).toContain('白切鸡')
   })
 })

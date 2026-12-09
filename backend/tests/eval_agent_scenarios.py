@@ -90,6 +90,7 @@ def run_eval():
 
     # Clean up assistant draft and verify structured modifier dynamic pricing + order snapshot
     api("/guest/assistant", "POST", token=guest, data={"text": "清空草稿", "request_id": uuid4().hex})
+    api("/guest/assistant", "POST", token=guest, data={"text": "确认清空草稿", "request_id": uuid4().hex})
     menu = api("/guest/menu", token=guest)["dishes"]
     mod_dish = next(d for d in menu if any(opt["price_delta_fen"] > 0 for g in d.get("modifier_groups", []) for opt in g["options"]))
     mod_opt = next(opt for g in mod_dish["modifier_groups"] for opt in g["options"] if opt["price_delta_fen"] > 0)

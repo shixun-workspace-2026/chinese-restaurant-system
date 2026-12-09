@@ -164,7 +164,7 @@ def compare_quote(db, session, items, lock=False, existing_quote=False, previous
             or "[已确认提醒]" in (item.get("preparation_note") or "")
             or "[已确认提醒]" in (item.get("note") or "")
         )
-        if not code and not acknowledged and item["quantity"] > previous_quantities.get(item["dish_id"],0):
+        if not code and not acknowledged:
             if allergy_matches(dish["recipe_id"], restrictions, reviews, references.get(item["dish_id"],())):
                 code = "EXCLUSION_CONFLICT"
         if not code and existing_quote:

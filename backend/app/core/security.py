@@ -56,6 +56,43 @@ def _bearer_token(header):
     return text
 
 
+STAFF_CLERK_ACCOUNTS = {"staff2"}
+MANAGER_CAPABILITIES = (
+    "floor",
+    "open_table",
+    "serve_item",
+    "handle_service",
+    "confirm_legacy_order",
+    "cancel_or_abort_item",
+    "close_visit",
+    "manage_stock",
+    "view_settlements",
+    "manage_ai_config",
+    "reset_demo",
+)
+CLERK_CAPABILITIES = (
+    "floor",
+    "open_table",
+    "serve_item",
+    "handle_service",
+)
+
+
+def staff_tier(account: dict) -> str:
+    """Return 'CLERK' for restricted front-desk assistants or 'MANAGER' for supervisors."""
+    if account.get("role") != "STAFF":
+        return account.get("role") or ""
+    return "CLERK" if account.get("username") in STAFF_CLERK_ACCOUNTS else "MANAGER"
+
+
+def account_capabilities(account: dict) -> list[str]:
+    """Return concrete UI/API capability codes matching the authenticated account scope."""
+    role = account.get("role")
+    if role == "STAFF":
+        return list(CLERK_CAPABILITIES if staff_tier(account) == "CLERK" else MANAGER_CAPABILITIES)
+    return [role] if role else []
+
+
 def verify_account(header, role=None):
     token = _bearer_token(header)
     if not token:
@@ -68,6 +105,17 @@ def verify_account(header, role=None):
         fail(401, "LOGIN_REQUIRED", "请先登录")
     if role and account["role"] != role:
         fail(403, "FORBIDDEN", "当前角色没有权限执行此操作")
+    if account["role"] == "STAFF":
+        account["staff_tier"] = staff_tier(account)
+        account["capabilities"] = account_capabilities(account)
+    return account
+
+
+def verify_staff_manager(header):
+    """Require a supervisor-level STAFF account; assistant clerks receive 403."""
+    account = verify_account(header, "STAFF")
+    if staff_tier(account) != "MANAGER":
+        fail(403, "STAFF_MANAGER_REQUIRED", "当前为前厅协作岗，仅前厅主管可执行此操作")
     return account
 
 

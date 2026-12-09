@@ -5,6 +5,7 @@ from fastapi import APIRouter, Header, Query, Request
 
 from app.core.deps import Member, client_address
 from app.core.security import (
+    account_capabilities,
     digest,
     fail,
     hash_password,
@@ -12,6 +13,7 @@ from app.core.security import (
     limit_join,
     matches,
     reset_join,
+    staff_tier,
     verify_account,
     verify_guest,
 )
@@ -29,7 +31,23 @@ def account_login(db, row, password, message):
         "INSERT INTO account_token VALUES (%s,%s,DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL 12 HOUR))",
         (digest(token), row["id"]),
     )
-    return {"token": token, "username": row["username"], "role": row["role"]}
+    payload = {"token": token, "username": row["username"], "role": row["role"]}
+    if row["role"] == "STAFF":
+        payload["staff_tier"] = staff_tier(row)
+        payload["capabilities"] = account_capabilities(row)
+    return payload
+
+
+@router.get("/me")
+def current_account(authorization: Annotated[str | None, Header()] = None):
+    account = verify_account(authorization)
+    return {
+        "id": account["id"],
+        "username": account["username"],
+        "role": account["role"],
+        "staff_tier": account.get("staff_tier"),
+        "capabilities": account.get("capabilities", []),
+    }
 
 
 @router.post("/login")

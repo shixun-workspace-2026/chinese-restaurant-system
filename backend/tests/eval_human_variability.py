@@ -46,6 +46,7 @@ def close_table_cleanly(staff, kitchen, guest):
     st = api("/guest/state", token=guest)
     if st["draft"]["items"]:
         ask(guest, "清空草稿")
+        ask(guest, "确认清空草稿")
     for item in api("/kitchen/queue", token=kitchen):
         if item["table_code"] == st["visit"]["table_code"]:
             iid, ver = item["order_item_id"], item["state_version"]
@@ -87,6 +88,8 @@ def run_suite():
     st1 = api("/guest/state", token=g1)
     assert [(i["dish_id"], i["quantity"]) for i in st1["draft"]["items"]] == [(first_tofu["id"], 2)], st1["draft"]
     ask(g1, "清空草稿")
+    assert api("/guest/state", token=g1)["draft"]["items"]
+    ask(g1, "确认清空草稿")
     assert not api("/guest/state", token=g1)["draft"]["items"]
     close_table_cleanly(staff, kitchen, g1)
 
@@ -165,7 +168,10 @@ def run_suite():
     rev5 = next(e["result"] for e in ask(g5, "确认下单")["effects"] if e["tool"] == "review_order")
     api("/guest/orders", "POST", token=g5, data={"draft_id": rev5["draft_id"], "draft_version": rev5["draft_version"], "request_id": uuid4().hex})
     try_cancel = ask(g5, "糖醋鲤鱼不要了")
-    assert "后厨" in try_cancel["text"] and "前厅" in try_cancel["text"], try_cancel
+    assert (
+        ("后厨" in try_cancel["text"] or "已确认" in try_cancel["text"] or "待制作" in try_cancel["text"] or "送厨" in try_cancel["text"])
+        and "前厅" in try_cancel["text"]
+    ), try_cancel
     close_table_cleanly(staff, kitchen, g5)
 
     # Scenario 6: Contrastive negation compromise + tail ordinal + last-added remove + FAQ

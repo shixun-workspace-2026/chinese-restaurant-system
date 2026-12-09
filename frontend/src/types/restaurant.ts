@@ -39,12 +39,27 @@ export interface MemberHistory {
 export interface MemberProfile {
   phone?: string | null; taste_ids: number[]; history: MemberHistory[];
 }
+export interface AiTraceItem {
+  event_code: string
+  label: string
+  dish_name: string | null
+  evidence_ref: string | null
+  happened_at: string
+}
+export interface StaffProfile {
+  id: number
+  username: string
+  role: string
+  staff_tier?: 'MANAGER' | 'CLERK' | string | null
+  capabilities: string[]
+}
 export interface SettlementRow {
   session_id: number; table_code: string; display_name: string; business_date: string;
   guest_count: number; is_member: number | boolean; opened_at: string; closed_at: string;
   subtotal_fen: number; discount_fen: number; payable_fen: number; rate_percent: number;
   discount_kind: Bill['discount_kind'] | null; collected_by_name: string | null;
   items: { name: string; quantity: number; price_fen: number }[];
+  ai_traces?: AiTraceItem[];
 }
 export interface SettlementsResponse {
   business_date: string | null;
@@ -55,7 +70,8 @@ export const discountName: Record<Bill['discount_kind'],string> = {
   GUEST:'顾客优惠', GUEST_STANDARD:'普通顾客', GUEST_TUESDAY:'周二顾客优惠', MEMBER:'会员优惠', MEMBER_TUESDAY:'周二会员日',
 }
 export const discountRate = (bill: Bill) => bill.rate_percent===100 ? '原价' : (bill.rate_percent/10).toLocaleString('zh-CN',{maximumFractionDigits:1})+'折'
-export interface VisitState { visit: Visit; diet_notes: {name:string;exclusion_kind:string}[]; draft: Draft; batches: Batch[]; requests: RequestRow[]; confirmed_total_fen: number; bill: Bill; estimated_bill: Bill }
+export const discountedFen = (subtotalFen: number, ratePercent: number) => Math.floor((subtotalFen * ratePercent + 50) / 100)
+export interface VisitState { visit: Visit; diet_notes: {name:string;exclusion_kind:string}[]; draft: Draft; batches: Batch[]; requests: RequestRow[]; confirmed_total_fen: number; bill: Bill; estimated_bill: Bill; ai_traces?: AiTraceItem[] }
 export interface PlanLine { dish_id: number; name: string; quantity: number; price_fen: number }
 export interface Plan {
   status: string; options: (Dish & { completion?: PlanLine[] })[]; items: PlanLine[];

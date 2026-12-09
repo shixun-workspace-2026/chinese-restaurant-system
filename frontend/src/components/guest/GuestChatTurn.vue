@@ -146,6 +146,23 @@ function planTotal(plan: Plan) {
         </div>
       </details>
 
+      <section v-if="effect.tool==='confirm_action' && effect.result" class="assistant-result" aria-label="确认操作">
+        <b>敏感操作二次确认</b>
+        <p class="meta">
+          将清空待下单草稿共 {{ (effect.result as { count?: number }).count || 0 }} 份菜品（{{ ((effect.result as { names?: string[] }).names || []).join('、') || '全部未送厨菜品' }}）。
+        </p>
+        <div class="row wrap">
+          <button
+            v-if="state?.draft.items.length"
+            type="button"
+            class="workspace-button"
+            :disabled="busy"
+            @click="emit('ask', '确认清空草稿')"
+          >确认清空草稿</button>
+          <button type="button" class="workspace-link" :disabled="busy" @click="emit('focusComposer')">暂不清空</button>
+        </div>
+      </section>
+
       <section v-if="['edit_draft','apply_plan','review_order'].includes(effect.tool) && effect.result" class="assistant-result" aria-label="餐单结果">
         <div class="row between wrap">
           <b>{{ effect.tool==='review_order' ? '订单核对' : '餐单已更新' }}</b>

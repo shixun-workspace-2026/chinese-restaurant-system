@@ -34,6 +34,17 @@ defineProps<{
         <div v-if="row.items?.length" class="tags">
           <span v-for="(item, idx) in row.items" :key="idx" class="tag">{{ item.name }} × {{ item.quantity }}</span>
         </div>
+        <details v-if="row.ai_traces?.length" class="ops-disclosure">
+          <summary>本餐 AI 工具与依据轨迹（{{ row.ai_traces.length }} 项 · 已脱敏）</summary>
+          <div class="ops-audit" style="padding:8px 0 0">
+            <p v-for="(trace, tIdx) in row.ai_traces" :key="tIdx">
+              <time>{{ trace.happened_at.slice(11, 19) }}</time>
+              <b>{{ trace.label }}</b>
+              <span v-if="trace.dish_name">菜品：{{ trace.dish_name }}</span>
+              <span v-if="trace.evidence_ref">依据/状态：{{ trace.evidence_ref }}</span>
+            </p>
+          </div>
+        </details>
       </article>
     </div>
     <p v-else class="ops-empty">暂无已关台消费记录。</p>

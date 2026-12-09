@@ -1,6 +1,7 @@
 import json
 import re
 from datetime import date
+from decimal import Decimal
 
 from app.services.tastes import GROUPS, SPOKEN
 
@@ -122,8 +123,52 @@ NOTE_CUE_RE = re.compile(
 EXPLICIT_NOTE_TAIL_RE = re.compile(r"(?:备注|要求|写法|做法)[：:\s]*([^，。！？；\n]{2,40})")
 
 
+CLEAR_DRAFT_INTENT_RE = re.compile(r"清空(?:草稿|餐单|点餐|购物|全部)?|清除(?:草稿|餐单)|重置(?:草稿|餐单)")
+CLEAR_CONFIRM_EXPLICIT_RE = re.compile(
+    r"(?:确认|确定|是的|真的|立即|执行|马上).{0,4}(?:清空|清除|重置)(?:草稿|餐单|全部)?|(?:清空|清除|重置)(?:草稿|餐单).{0,4}(?:确认|确定)"
+)
+UNRECORDED_STORE_INFO_RE = re.compile(
+    r"停车(?:费|场|位)?|泊车|Wi-?Fi|wifi|无线网|包[间厢](?:费|低消)?|最低消费|店在哪|地址|位置在哪|怎么走|地铁|公交|"
+    r"支付宝|微信(?:支付|付款)|团购|代金券|优惠券|插座|充电宝|无障碍|宠物|带狗|带猫|外带酒水|自带酒水|开瓶费|外卖|送餐|刷卡|POS|宝宝餐具|婴儿车"
+)
+OUT_OF_SCOPE_RE = re.compile(
+    r"天气|气温|下雨|几度|股票|基金|大盘|彩票|写代码|Python|Java|SQL|编程|写作文|写诗|翻译|英语|英文|新闻|热搜|总统|"
+    r"高数|微积分|方程|机票|火车票|酒店攻略|讲个?笑话|脑筋急转弯|电影|电视剧|小说|游戏|王者荣耀|原神|唱歌|星座|算命|旅游|考驾照|考研|买房"
+)
+
+
 def encode(value):
-    return json.dumps(value, ensure_ascii=False, default=lambda item: item.isoformat() if isinstance(item, date) else str(item))
+    def _default(item):
+        if isinstance(item, date):
+            return item.isoformat()
+        if isinstance(item, Decimal):
+            if item.is_finite():
+                return int(item) if item == item.to_integral_value() else float(item)
+            return str(item)
+        return str(item)
+
+    return json.dumps(value, ensure_ascii=False, default=_default)
+
+
+def boundary_reply(text, has_dish_mentions=False):
+    """Return deterministic (event_code, reason_code, reply_text) for out-of-scope or unrecorded store questions."""
+    if has_dish_mentions or asks_extra(text) or requested_actions(text) or faq_reply(text, None):
+        return None
+    if UNRECORDED_STORE_INFO_RE.search(text):
+        return (
+            "AI_ESCALATION",
+            "STORE_INFO_UNRECORDED",
+            "抱歉，门店目前暂未向系统录入该项补充规则或现场设施信息（如停车收费、Wi-Fi、包间低消、外带酒水或宠物规定等），"
+            "建议联系前厅工作人员或点击「呼叫服务员」现场核实。您也可以继续问我今日菜品推荐、配料来源或本桌账单。",
+        )
+    if OUT_OF_SCOPE_RE.search(text) and not re.search(r"菜|吃|喝|辣|鲜|甜|淡|汤|面|饭|点餐|下单|结账|买单|菜单", text):
+        return (
+            "AI_REFUSAL",
+            "OUT_OF_SCOPE",
+            "抱歉，我是一桌好菜的点餐助手，超出门店点餐与餐饮服务范围的问题（如天气查询、编写代码或生活百科）暂无法处理。"
+            "您可以让我帮您按人数与口味搭配一桌菜、查询菜品价格余量与配料溯源、调整草稿备注，或核对餐单与发起结账/加水催菜。",
+        )
+    return None
 
 
 def load_json(value, default):
@@ -450,11 +495,23 @@ def extract_dish_changes(text, dishes, candidates, draft_quantities, last_draft_
             )[0]
             clause_rm = bool(REMOVAL_PHRASE.search(clause_text))
             local_rm = bool(REMOVAL_PHRASE.search(local_prefix) or REMOVAL_PHRASE.search(local_suffix))
+            swap_out = bool(
+                re.search(r"换(?:成|为)|改换", local_suffix)
+                and idx + 1 < len(mentions)
+                and mentions[idx + 1][0] < c_end
+            )
+            swap_in = bool(
+                re.search(r"换(?:成|为)|改换", local_prefix)
+                and idx > 0
+                and mentions[idx - 1][0] >= c_start
+            )
             set_m = SET_QTY_SUFFIX_RE.search(local_suffix)
             clause_qty_unit = bool(re.search(rf"{QTY_NUM_RE}\s*{UNIT_RE}", clause_text))
             clause_has_order = bool(
                 any(w in clause_text for w in removal_words)
                 or clause_rm
+                or swap_out
+                or swap_in
                 or set_m
                 or clause_qty_unit
                 or clause_order_re.search(clause_text)
@@ -495,10 +552,13 @@ def extract_dish_changes(text, dishes, candidates, draft_quantities, last_draft_
             if set_m:
                 action = "set"
                 qty = number(set_m[1])
-            elif not (local_rm or local_add or clause_rm or clause_order_re.search(clause_text) or clause_qty_unit) and in_draft and (item_note or local_mods):
+            elif not (local_rm or local_add or swap_out or swap_in or clause_rm or clause_order_re.search(clause_text) or clause_qty_unit) and in_draft and (item_note or local_mods):
                 action = "note"
                 qty = draft_quantities[dish["id"]]
-            elif local_rm or (clause_rm and not local_add and not re.search(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_prefix + local_suffix)):
+            elif swap_out:
+                action = "remove"
+                qty = draft_quantities.get(dish["id"], 1)
+            elif local_rm or (clause_rm and not swap_in and not local_add and not re.search(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_prefix + local_suffix)):
                 action = "remove"
                 qty_suffix = re.search(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_suffix)
                 qty_prefixes = re.findall(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_prefix)
@@ -507,7 +567,7 @@ def extract_dish_changes(text, dishes, candidates, draft_quantities, last_draft_
                     if qty_suffix
                     else (number(qty_prefixes[-1]) if qty_prefixes else (1 if DECREMENT_PHRASE.search(local_prefix + local_suffix) else draft_quantities.get(dish["id"], 1)))
                 )
-            elif local_add or clause_has_order or clause_qty_unit:
+            elif swap_in or local_add or clause_has_order or clause_qty_unit:
                 action = "add"
                 qty_suffix = re.search(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_suffix)
                 qty_prefixes = re.findall(rf"{QTY_NUM_RE}\s*{UNIT_RE}", local_prefix)

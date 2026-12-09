@@ -400,15 +400,29 @@ if os.environ.get("DB_NAME","").startswith("restaurant_pbl_check_"):
     tuesday_receipt=close(tuesday_guest)["bill"]
     assert tuesday_receipt["discount_kind"]=="MEMBER_TUESDAY" and tuesday_receipt["payable_fen"]==4582,tuesday_receipt
 
-    # V2: Engine mode, safe agent-config read, and acknowledged conflict + kitchen prep note
+    # V2: Engine mode, safe agent-config read, RBAC split (staff vs staff2), mid-draft allergy check & AI provenance
     assert request("/health").get("engine_mode") in {"LOCAL","MODEL"}
     cfg=request("/staff/agent-config",token=staff)
     assert "mode" in cfg and "api_key" not in cfg,cfg
+    staff2=request("/auth/login","POST",{"username":"staff2","password":os.environ.get("DEMO_ACCOUNT_PASSWORD","table-demo-2026")})["token"]
+    me_staff2=request("/auth/me",token=staff2)
+    assert me_staff2.get("staff_tier")=="CLERK" and "manage_stock" not in me_staff2.get("capabilities",[]),me_staff2
+    request("/staff/settlements",token=staff2,expected=403)
+    request("/staff/agent-config",token=staff2,expected=403)
+    request("/staff/stock",token=staff2,expected=403)
     ack_open=request("/staff/tables/T01/open","POST",{"guest_count":2},staff)
     ack_guest=scan(ack_open)["token"]
-    request("/guest/settings","PUT",{"guest_count":2,"exclusions":[{"code":"PEANUT","kind":"ALLERGY"}]},ack_guest)
+    request(f"/staff/visits/{ack_open['session_id']}/close","POST",{"expected_version":1,"payment_confirmed":True},staff2,expected=403)
     gongbao=next(d for d in request("/guest/menu",token=ack_guest)["dishes"] if any("花生" in a for a in d["allergens"]))
-    ack_draft=request("/guest/draft","PUT",{"draft_id":None,"draft_version":0,"items":[
+    pre_draft=request("/guest/draft","PUT",{"draft_id":None,"draft_version":0,"items":[{"dish_id":gongbao["id"],"quantity":1}]},ack_guest)
+    request("/guest/settings","PUT",{"guest_count":2,"exclusions":[{"code":"PEANUT","kind":"ALLERGY"}]},ack_guest)
+    request("/guest/draft","PUT",{"draft_id":pre_draft["id"],"draft_version":pre_draft["draft_version"],"items":[
+        {"dish_id":gongbao["id"],"quantity":1,"acknowledge_conflicts":False}
+    ]},ack_guest,expected=409)
+    request("/guest/assistant","POST",{"text":"麻婆豆腐有哪些配料","request_id":uuid4().hex},ack_guest)
+    live_visit=request(f"/staff/visits/{ack_open['session_id']}",token=staff2)
+    assert live_visit.get("ai_traces"),live_visit
+    ack_draft=request("/guest/draft","PUT",{"draft_id":pre_draft["id"],"draft_version":pre_draft["draft_version"],"items":[
         {"dish_id":gongbao["id"],"quantity":1,"note":"少油免葱","acknowledge_conflicts":True}
     ]},ack_guest)
     assert ack_draft["items"][0].get("conflict_acknowledged") and "少油免葱" in (ack_draft["items"][0].get("preparation_note") or ""),ack_draft
@@ -418,6 +432,12 @@ if os.environ.get("DB_NAME","").startswith("restaurant_pbl_check_"):
     assert any("[已确认提醒]" in n and "少油免葱" in n for n in q_notes),q_notes
     serve_queue()
     close(ack_guest)
+    closed_settlements=request("/staff/settlements",token=staff)
+    ack_row=next((r for r in closed_settlements["rows"] if r["session_id"]==ack_open["session_id"]),None)
+    assert ack_row and ack_row.get("ai_traces"),ack_row
+    with transaction() as db:
+        raw_turns=one(db,"SELECT COUNT(*) AS c FROM assistant_turn a JOIN session_guest g ON g.id=a.guest_id WHERE g.session_id=%s",(ack_open["session_id"],))["c"]
+        assert raw_turns==0,raw_turns
 
 print('Code-free join, temporary memory cleanup, weekday and Tuesday bills and paid receipt replay passed.',flush=True)
 print('Concurrent checkout/add-on exclusion: 10/10.',flush=True)

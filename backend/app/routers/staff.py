@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Header
 from fastapi.responses import StreamingResponse
 
-from app.core.deps import Staff
+from app.core.deps import Staff, StaffAccount, StaffManager
 from app.core.security import fail, rate_limit, verify_sse_access
 from app.db import all_rows, business_day, one, transaction
 from app.schemas.contracts import Action, AgentConfigUpdate, CloseTable, LotInput, OpenTable, RecipeReview, StockUpdate
@@ -28,13 +28,13 @@ def front_events(ticket: str | None = None, authorization: Annotated[str | None,
 
 
 @router.get("/settlements")
-def front_settlements(_actor: Staff, day: date | None = None):
+def front_settlements(_actor: StaffManager, day: date | None = None):
     with transaction() as db:
         return staff.settlements(db, day)
 
 
 @router.post("/demo/reset")
-def staff_demo_reset(_actor: Staff):
+def staff_demo_reset(_actor: StaffManager):
     if os.environ.get("DEMO_MODE") != "1":
         fail(403, "DEMO_ONLY", "仅演示模式允许重置场景")
     from app import demo_scenario
@@ -45,19 +45,19 @@ def staff_demo_reset(_actor: Staff):
 
 
 @router.get("/agent-config")
-def staff_agent_config(_actor: Staff):
+def staff_agent_config(_actor: StaffManager):
     return agent.model_status()
 
 
 @router.put("/agent-config")
-def staff_update_agent_config(body: AgentConfigUpdate, _actor: Staff):
+def staff_update_agent_config(body: AgentConfigUpdate, _actor: StaffManager):
     if os.environ.get("DEMO_MODE") != "1":
         fail(403, "DEMO_ONLY", "仅演示模式允许在线修改模型配置")
     return agent.configure_model(body.base_url, body.model_name, body.api_key, body.keep_existing_key)
 
 
 @router.post("/agent-config/test")
-def staff_test_agent_config(actor: Staff, body: AgentConfigUpdate | None = None):
+def staff_test_agent_config(actor: StaffManager, body: AgentConfigUpdate | None = None):
     if os.environ.get("DEMO_MODE") != "1":
         fail(403, "DEMO_ONLY", "仅演示模式允许在线测试模型连接")
     rate_limit("model-test", actor, limit=15, window_seconds=120, message="模型连接测试过于频繁，请稍后重试")
@@ -80,11 +80,14 @@ def open_table(table_code: str, body: OpenTable, actor: Staff):
 @router.get("/visits/{sid}")
 def staff_visit(sid: int, _actor: Staff):
     with transaction() as db:
-        return orders.visit_state(db, sid) | {"audit": staff.audit_for_visit(db, sid)}
+        return orders.visit_state(db, sid) | {
+            "audit": staff.audit_for_visit(db, sid),
+            "ai_traces": staff.ai_traces_for_sessions(db, [sid]).get(sid, []),
+        }
 
 
 @router.post("/orders/{batch_id}/confirm")
-def staff_confirm(batch_id: int, actor: Staff):
+def staff_confirm(batch_id: int, actor: StaffManager):
     with transaction() as db:
         result = orders.confirm_order(db, batch_id, actor)
     events.publish("orders")
@@ -95,15 +98,17 @@ def staff_confirm(batch_id: int, actor: Staff):
 
 
 @router.post("/items/{item_id}/{action}")
-def staff_item(item_id: int, action: Literal["serve", "cancel", "abort"], body: Action, actor: Staff):
+def staff_item(item_id: int, action: Literal["serve", "cancel", "abort"], body: Action, actor: StaffAccount):
+    if action in {"cancel", "abort"} and actor.get("staff_tier") != "MANAGER":
+        fail(403, "STAFF_MANAGER_REQUIRED", "当前为前厅协作岗，仅前厅主管可执行退撤或终止出品")
     with transaction() as db:
-        result = orders.change_item(db, item_id, action, body.expected_version, body.reason, actor)
+        result = orders.change_item(db, item_id, action, body.expected_version, body.reason, actor["id"])
     events.publish("kitchen")
     return result
 
 
 @router.post("/visits/{sid}/close")
-def staff_close(sid: int, body: CloseTable, actor: Staff):
+def staff_close(sid: int, body: CloseTable, actor: StaffManager):
     with transaction() as db:
         result = orders.close_visit(db, sid, body.expected_version, actor, body.payment_confirmed)
     events.publish("visit_closed", sid)
@@ -134,13 +139,13 @@ def staff_service(identity: int, action: Literal["done", "cancel"], body: Action
 
 
 @router.get("/stock")
-def staff_stock(_actor: Staff, day: date | None = None):
+def staff_stock(_actor: StaffManager, day: date | None = None):
     with transaction() as db:
         return {"dishes": menu.menu_rows(db, day or business_day(), show_all=True), "flags": all_rows(db, "SELECT flag_code AS code,name FROM food_flag")}
 
 
 @router.put("/stock/{dish_id}")
-def staff_change_stock(dish_id: int, body: StockUpdate, actor: Staff, day: date | None = None):
+def staff_change_stock(dish_id: int, body: StockUpdate, actor: StaffManager, day: date | None = None):
     with transaction() as db:
         result = staff.change_stock(db, day or business_day(), dish_id, body, actor)
     events.publish("stock")
@@ -148,7 +153,7 @@ def staff_change_stock(dish_id: int, body: StockUpdate, actor: Staff, day: date 
 
 
 @router.post("/stock/{dish_id}/recipe")
-def staff_recipe(dish_id: int, body: RecipeReview, actor: Staff, day: date | None = None):
+def staff_recipe(dish_id: int, body: RecipeReview, actor: StaffManager, day: date | None = None):
     with transaction() as db:
         result = staff.new_recipe(db, day or business_day(), dish_id, body, actor)
     events.publish("stock")
@@ -156,7 +161,7 @@ def staff_recipe(dish_id: int, body: RecipeReview, actor: Staff, day: date | Non
 
 
 @router.post("/stock/{dish_id}/lots")
-def staff_lot(dish_id: int, body: LotInput, actor: Staff, day: date | None = None):
+def staff_lot(dish_id: int, body: LotInput, actor: StaffManager, day: date | None = None):
     with transaction() as db:
         result = staff.bind_lot(db, day or business_day(), dish_id, body, actor)
     events.publish("stock")

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { money } from '../api/client'
+import { errorText, money } from '../api/client'
 import { useCatalogStore } from '../stores/catalog'
 import { useTableStore } from '../stores/table'
 import type { Dish } from '../types/restaurant'
-import { labels, tasteGroupNames } from '../types/restaurant'
+import { discountedFen, labels, tasteGroupNames } from '../types/restaurant'
 import '../styles/home.css'
 
 const catalog = useCatalogStore()
@@ -17,6 +17,7 @@ const hoverCat = ref<string | null>(null)
 const selectedCuisine = ref('赣菜')
 const spicyFloorTab = ref<'hot' | 'cold' | 'soup'>('hot')
 const freshFloorTab = ref<'fresh' | 'sweet' | 'staple'>('fresh')
+const quickFeedback = ref<{ type: 'error' | 'ok'; text: string } | null>(null)
 const visibleSections = ref<Record<string, boolean>>({
   promo: true,
   cuisines: true,
@@ -122,11 +123,18 @@ function togglePause() {
 }
 
 async function quickAdd(dishId: number) {
+  quickFeedback.value = null
   if (!table.token || !table.state) {
     table.openCart()
     return
   }
-  await table.changeItemQty(dishId, 1)
+  try {
+    await table.changeItemQty(dishId, 1)
+    const dishName = catalog.dishById(dishId)?.name || '菜品'
+    quickFeedback.value = { type: 'ok', text: `已将「${dishName}」加入本桌草稿` }
+  } catch (err) {
+    quickFeedback.value = { type: 'error', text: errorText(err) }
+  }
 }
 
 function setupScrollReveals() {
@@ -228,7 +236,7 @@ onBeforeUnmount(() => {
                 </div>
                 <p class="hero-desc">
                   {{ activeSlide.composition || '当季鲜采原料搭配经典火候工艺，不设标签硬限制。' }}
-                  <span>· 会员 8.8 折约 {{ money(Math.round(activeSlide.price_fen * 0.88)) }} · {{ (activeSlide.taste_groups || []).map((g) => tasteGroupNames[g] || g).join(' / ') || '经典风味' }}</span>
+                  <span>· 整桌 8.8 折约 {{ money(discountedFen(activeSlide.price_fen, 88)) }} · {{ (activeSlide.taste_groups || []).map((g) => tasteGroupNames[g] || g).join(' / ') || '经典风味' }}</span>
                 </p>
                 <div class="hero-actions">
                   <RouterLink :to="`/dish/${activeSlide.id}`" class="hero-btn primary">查看详情与加菜</RouterLink>
@@ -268,7 +276,7 @@ onBeforeUnmount(() => {
         <div class="promo-tiles">
           <RouterLink to="/order" class="promo-tile"><b>AI</b><span>智能配餐</span></RouterLink>
           <RouterLink to="/login" class="promo-tile"><b>7.9折</b><span>周二会员日</span></RouterLink>
-          <RouterLink to="/menu" class="promo-tile"><b>55+</b><span>八大菜系</span></RouterLink>
+          <RouterLink to="/menu" class="promo-tile"><b>55+</b><span>九大菜系</span></RouterLink>
           <button type="button" class="promo-tile" @click="table.openCart()"><b>单</b><span>本桌清单</span></button>
           <RouterLink :to="{ path: '/menu', query: { cat: 'STAPLE' } }" class="promo-tile"><b>主食</b><span>粉面炒饭</span></RouterLink>
           <RouterLink to="/staff" class="promo-tile"><b>前厅</b><span>开桌协同</span></RouterLink>
@@ -303,7 +311,7 @@ onBeforeUnmount(() => {
     <section id="cuisines" class="home-section home-cuisine-stage reveal-section" :class="{ 'is-visible': visibleSections.cuisines }" data-reveal="cuisines">
       <div class="floor-head">
         <div>
-          <h2>八大风味 · 随心切换</h2>
+          <h2>九大风味 · 随心切换</h2>
           <p>点击任一菜系即时浏览招牌菜品；支持跨菜系点单，不受单一标签限制。</p>
         </div>
         <div class="cuisine-tabs" role="tablist" aria-label="菜系切换">
@@ -319,6 +327,16 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+
+      <p
+        v-if="quickFeedback"
+        class="home-quick-feedback"
+        :class="quickFeedback.type === 'error' ? 'is-error' : 'is-ok'"
+        role="status"
+      >
+        <span>{{ quickFeedback.text }}</span>
+        <button type="button" @click="quickFeedback = null">✕</button>
+      </p>
 
       <transition name="grid-fade" mode="out-in">
         <div :key="selectedCuisine" class="home-dish-grid">
@@ -381,7 +399,7 @@ onBeforeUnmount(() => {
     <section class="home-section brick-floor reveal-section" :class="{ 'is-visible': visibleSections.fresh }" data-reveal="fresh">
       <div class="floor-head">
         <div>
-          <h2>粤苏浙鲁 · 清鲜匠心与主食茶饮</h2>
+          <h2>粤苏浙鲁闽 · 清鲜匠心与主食茶饮</h2>
         </div>
         <div class="floor-tabs">
           <button type="button" :class="{ active: freshFloorTab === 'fresh' }" @click="freshFloorTab = 'fresh'">清鲜名菜</button>

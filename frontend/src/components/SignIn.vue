@@ -25,8 +25,8 @@ interface DemoCredential {
 
 const DEMO_ACCOUNTS: Record<'STAFF' | 'KITCHEN' | 'MEMBER', DemoCredential[]> = {
   STAFF: [
-    { label: '前厅主管（默认）', tag: '全权限', username: 'staff', password: 'table-demo-2026', desc: '开台核单 / 收款结账 / AI引擎配置' },
-    { label: '前厅迎宾副班', tag: '协作岗', username: 'staff2', password: 'table-demo-2026', desc: '双前厅协同演练 / 传菜与服务处理' },
+    { label: '前厅主管（默认）', tag: '全权限', username: 'staff', password: 'table-demo-2026', desc: '开台核单 / 收款结账 / 供餐管理 / AI配置' },
+    { label: '前厅迎宾副班', tag: '协作岗', username: 'staff2', password: 'table-demo-2026', desc: '开台接待 / 餐桌二维码与传菜服务处理（受限权限）' },
   ],
   KITCHEN: [
     { label: '热菜主厨（默认）', tag: '灶台', username: 'kitchen', password: 'table-demo-2026', desc: '接单制作 / 出菜叫号 / 退撤单处理' },

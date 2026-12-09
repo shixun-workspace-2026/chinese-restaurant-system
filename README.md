@@ -4,7 +4,7 @@
 
 ## 本机演示
 
-从本机运行后打开 `http://127.0.0.1:5178`。首页可浏览特色菜、九大菜系和主题餐桌。点餐助手在 `/order`，菜单在 `/menu`，会员登录在 `/login`。前厅账号 `staff`，后厨账号 `kitchen`，演示员工密码由 `DEMO_ACCOUNT_PASSWORD` 配置，默认 `table-demo-2026`。演示会员使用手机号 `13800001101` 或 `13800001102` 登录，初始密码为各自手机号后六位。
+从本机运行后打开 `http://127.0.0.1:5178`。首页可浏览特色菜、九大菜系和主题餐桌。点餐助手在 `/order`，菜单在 `/menu`，会员登录在 `/login`。员工登录支持角色分权：前厅主管 `staff`（全权限）、前厅协作岗 `staff2`（仅限开台接待、二维码、已出菜送达与桌边服务，无权修改库存、看账单、改 AI 配置或关台，服务端统一返回 `403`）、后厨账号 `kitchen`，演示员工密码由 `DEMO_ACCOUNT_PASSWORD` 配置，默认 `table-demo-2026`。演示会员使用手机号 `13800001101` 或 `13800001102` 登录，初始密码为各自手机号后六位。
 
 顾客可直接开始点餐，由系统分配空桌。已开台的同桌可扫该餐桌二维码加入。普通顾客可选填手机号，仅关联本餐。会员登录后可选择沿用已保存的口味。
 
@@ -39,8 +39,8 @@
 - Vue 前端在 `frontend/`（路由懒加载与分包构建），FastAPI 后端按 `routers/`、`services/agent/` 与连接池模块化组织。接口前缀 `/api/v1`，业务字段使用 `snake_case`。
 - 首页和未入桌菜单通过 `GET /api/v1/catalog` 读取上架菜品。桌边餐单、配方与批次详情继续使用本餐授权接口，SSE 长连接经 `POST /api/v1/auth/sse-ticket` 换取单次短效票据。
 - Apifox 可导入 [随项目附的 OpenAPI](docs/openapi.json)，或从本机 FastAPI 地址 `http://127.0.0.1:18090/openapi.json` 获取。顾客与员工凭证通过 `Authorization: Bearer` 发送，关联会员补充 `X-Member-Token`。
-- `backend/tests/verify_flow.py` 用独立演示库检查下单、并发、退菜库存回补、溯源、过敏约束和关台。用 `TEST_BASE_URL` 指向测试 API。
-- `backend/tests/verify_agent_meal.py` 与 `backend/tests/eval_agent_scenarios.py` 覆盖多口味、跨菜系混搭、分菜备注点单、歧义澄清、Prompt 注入防护、SSRF/SSE 防重放、出菜与统一结算。
-- 在 `backend` 目录执行 `python tests/verify_recommendation.py`，设置 Python 模块查找路径为 `backend`。多轮模拟 DeepSeek 协议检查由 `verify_flow.py` 在流程中调用。
+- `backend/tests/verify_flow.py` 用独立演示库检查下单、并发、`staff`/`staff2` 权限拦截、退菜库存回补、溯源、过敏约束、关台 AI 脱敏审计轨迹与对话原文清理。用 `TEST_BASE_URL` 指向测试 API。
+- `backend/tests/verify_agent_meal.py`、`eval_agent_scenarios.py` 与 `eval_human_variability.py` 覆盖多口味、跨菜系混搭、分菜备注点单、歧义澄清、清空草稿二次确认、边界转人工/拒答、Prompt 注入防护、SSRF/SSE 防重放、出菜与统一结算。
+- 在 `backend` 目录执行 `python -m unittest discover -s tests` 与 `python tests/verify_recommendation.py` 进行无数据库单元测试和 30 组推荐约束验证。多轮模拟 DeepSeek 协议检查由 `verify_flow.py` 在流程中调用。
 - `frontend/tests/verify_browser.cjs` 用独立演示桌复跑三端界面。运行方法、已测用例及截图见 [改版验收](docs/改版联调验收.md)。初版记录见 [联调验收记录](docs/联调验收.md)。
 - [数据库设计](docs/数据库设计.md) · [本次改版方案](docs/Agent主导点餐改版执行方案.md) · [改版验收](docs/改版联调验收.md) · [新版界面验收](docs/新版界面验收.md)

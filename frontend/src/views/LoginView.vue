@@ -146,7 +146,7 @@ onMounted(()=>{
           </div>
           <div>
             <span>点餐助手页</span>
-            <small>免密直接入桌 <code>DEMO-GUEST</code> / <code>DEMO-FLOOR</code> / <code>DEMO-BILL</code></small>
+            <small>空闲桌 <code>DEMO-GUEST</code> / <code>DEMO-G2</code> 免码开台；已开桌请前厅扫码</small>
             <RouterLink to="/order">进入点餐 →</RouterLink>
           </div>
         </div>

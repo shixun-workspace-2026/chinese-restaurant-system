@@ -5,7 +5,7 @@ import { api, errorText, money } from '../api/client'
 import { useCatalogStore } from '../stores/catalog'
 import { useTableStore } from '../stores/table'
 import type { Evidence, ModifierGroup, ModifierOption } from '../types/restaurant'
-import { labels, tasteGroupNames } from '../types/restaurant'
+import { discountedFen, labels, tasteGroupNames } from '../types/restaurant'
 
 const route = useRoute()
 const catalog = useCatalogStore()
@@ -236,8 +236,8 @@ watch([dishId, () => table.token], () => {
               <small v-if="selectedDeltaFen > 0" class="mod-delta-tag">含规格加价 +{{ money(selectedDeltaFen) }}</small>
             </div>
             <div class="price-perks">
-              <span>会员 8.8 折预估：<b>{{ money(Math.round(effectiveUnitPrice * 0.88)) }}</b></span>
-              <span>周二会员日 7.9 折：<b>{{ money(Math.round(effectiveUnitPrice * 0.79)) }}</b></span>
+              <span>整桌 8.8 折参考：<b>{{ money(discountedFen(effectiveUnitPrice, 88)) }}</b></span>
+              <span>周二会员日 7.9 折：<b>{{ money(discountedFen(effectiveUnitPrice, 79)) }}</b></span>
             </div>
           </div>
 

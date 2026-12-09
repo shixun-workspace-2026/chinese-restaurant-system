@@ -63,11 +63,13 @@ const emit = defineEmits<{
 }>()
 
 const drawer = ref<HTMLDialogElement | null>(null)
+const confirmingAction = ref<'clearDraft' | 'deletePreference' | null>(null)
 const selectedGroup = (group: TasteGroup, ids: number[]) => group.taste_ids.some((id) => ids.includes(id))
 
 watch(
   () => props.panel,
   async (value) => {
+    confirmingAction.value = null
     await nextTick()
     if (value && !drawer.value?.open) drawer.value?.showModal()
     if (!value && drawer.value?.open) drawer.value?.close()
@@ -121,7 +123,13 @@ watch(
         <button class="workspace-button" :disabled="busy || !draftCanSubmit" @click="emit('submitOrder')">确认下单</button>
         <div class="row wrap">
           <button class="workspace-button pale" @click="emit('openPanel', 'progress')">查看已点菜品</button>
-          <button v-if="dishTotal" class="workspace-link" :disabled="busy" @click="emit('clearDraft')">清空草稿</button>
+          <template v-if="dishTotal">
+            <div v-if="confirmingAction==='clearDraft'" class="row wrap">
+              <button class="workspace-button" :disabled="busy" @click="confirmingAction=null;emit('clearDraft')">确认清空草稿</button>
+              <button class="workspace-link" :disabled="busy" @click="confirmingAction=null">取消</button>
+            </div>
+            <button v-else class="workspace-link" :disabled="busy" @click="confirmingAction='clearDraft'">清空草稿</button>
+          </template>
         </div>
         <div v-if="!state.visit.is_member" class="row wrap bill-account-actions">
           <button v-if="!state.visit.phone_bound" class="workspace-link" @click="emit('openPanel', 'phone')">绑定本餐手机号</button>
@@ -196,7 +204,11 @@ watch(
           <button v-if="!state" class="workspace-button" :disabled="busy" @click="emit('startOrdering')">开始点餐</button>
           <button v-if="state && profile.taste_ids.length" class="workspace-button" :disabled="busy" @click="emit('useMemberPreference')">沿用上次口味</button>
           <button v-if="state" class="workspace-button pale" :disabled="busy" @click="emit('savePreference')">保存当前口味</button>
-          <button class="workspace-button pale" :disabled="busy" @click="emit('deletePreference')">删除口味记忆</button>
+          <div v-if="confirmingAction==='deletePreference'" class="row wrap">
+            <button class="workspace-button" :disabled="busy" @click="confirmingAction=null;emit('deletePreference')">确认删除口味记忆</button>
+            <button class="workspace-link" :disabled="busy" @click="confirmingAction=null">取消</button>
+          </div>
+          <button v-else class="workspace-button pale" :disabled="busy" @click="confirmingAction='deletePreference'">删除口味记忆</button>
           <button v-if="state?.visit.is_member" class="workspace-button pale" :disabled="busy" @click="emit('unlinkMember')">解除本桌会员绑定</button>
           <div class="row between wrap">
             <RouterLink to="/login" class="link">查看历史餐单 ↗</RouterLink>

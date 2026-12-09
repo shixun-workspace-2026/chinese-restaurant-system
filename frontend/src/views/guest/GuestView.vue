@@ -304,6 +304,7 @@ async function refresh(initial = false) {
   if (token.value !== currentToken || version !== refreshVersion) return
   if (initial || !state.value) setForm(latest)
   state.value = latest
+  tableStore.state = latest
   dishes.value = menu.dishes
   tastes.value = menu.tastes
   menuTasteGroups.value = menu.taste_groups || []
@@ -339,6 +340,10 @@ function leave() {
   form.value = { people: 4, budget: 0, context: '', tastes: [], lessSpicy: false, flags: [], avoids: [] }
   closePanel()
   if (previousToken && localStorage.getItem('restaurantGuest') === previousToken) localStorage.removeItem('restaurantGuest')
+  if (tableStore.token === previousToken) {
+    tableStore.syncToken('')
+    tableStore.state = null
+  }
 }
 function clearClosedMeal() {
   leave()
@@ -374,6 +379,7 @@ async function join() {
       })
       token.value = r.token
       localStorage.setItem('restaurantGuest', r.token)
+      tableStore.syncToken(r.token)
     }
     await refresh(true)
     await autoLinkMember()
@@ -921,19 +927,17 @@ onUnmounted(() => {
           </div>
           <div v-if="catalogStore.demoMode && !state" class="demo-guest-bar" role="region" aria-label="演示餐桌与账号快捷体验">
             <div class="demo-guest-head">
-              <strong>快速切换不同演示餐桌 / 账号状态</strong>
-              <small>会员示例：13800001101 / 001101 · 13800001102 / 001102 · 13800001103 / 001103</small>
+              <strong>快速开启演示空桌 / 账号体验</strong>
+              <small>会员示例：13800001101 / 001101 · 已开台桌（如 DEMO-FLOOR）请从<RouterLink to="/staff">前厅扫码</RouterLink>加入</small>
             </div>
             <div class="demo-guest-buttons">
               <button type="button" :disabled="busy" @click="joinDemoTable('DEMO-GUEST')">
-                <b>DEMO-GUEST</b><span>新客空桌（从零AI点餐）</span>
+                <b>DEMO-GUEST</b><span>演示空桌（从零AI点餐）</span>
               </button>
-              <button type="button" :disabled="busy" @click="joinDemoTable('DEMO-FLOOR')">
-                <b>DEMO-FLOOR</b><span>用餐中（体验加菜与催菜）</span>
+              <button type="button" :disabled="busy" @click="joinDemoTable('DEMO-G2')">
+                <b>DEMO-G2</b><span>雅座二桌（独立空桌体验）</span>
               </button>
-              <button type="button" :disabled="busy" @click="joinDemoTable('DEMO-BILL')">
-                <b>DEMO-BILL</b><span>已上齐（体验账单与结账）</span>
-              </button>
+              <RouterLink to="/staff" class="workspace-link">前往前厅取 DEMO-FLOOR 二维码 ↗</RouterLink>
             </div>
           </div>
           <div class="welcome-actions row wrap">

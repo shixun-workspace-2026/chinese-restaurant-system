@@ -9,6 +9,13 @@ const MEMBER_KEY = 'restaurantMember'
 
 const stripAckPrefix = stripNotePrefixes
 
+function nextRequestId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 32)
+  }
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+}
+
 export interface DraftItemPayload {
   dish_id: number
   quantity: number
@@ -107,7 +114,7 @@ export const useTableStore = defineStore('table', () => {
     } else if (raw) {
       tableCode = raw.toUpperCase()
     }
-    const reqId = (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(16).slice(2).padEnd(32, '0')).replace(/-/g, '').slice(0, 32)
+    const reqId = nextRequestId()
     const joined = await api<{ token: string; session_id: number }>('/guest/join', {
       method: 'POST',
       body: {
@@ -206,16 +213,23 @@ export const useTableStore = defineStore('table', () => {
     return ensureDraftPayload([])
   }
 
-  async function submitDraft(note = '') {
-    if (!token.value || !state.value || !state.value.draft.items.length) return null
+  async function submitDraft() {
+    if (!token.value || !state.value || !state.value.draft.items.length || !state.value.draft.id) return null
     error.value = ''
     try {
-      await api('/guest/orders', {
+      const res = await api<{ id: number; status: string }>('/guest/orders', {
         method: 'POST',
         token: token.value,
-        body: { draft_id: state.value.draft.id, draft_version: state.value.draft.draft_version, note },
+        body: {
+          draft_id: state.value.draft.id,
+          draft_version: state.value.draft.draft_version,
+          request_id: nextRequestId(),
+        },
       })
-      notice.value = '订单已提交，等待前厅确认送厨'
+      notice.value =
+        res.status === 'RETURNED'
+          ? '订单因余量或价格变化退回，请在点餐页核对'
+          : '订单已直接送往后厨制作，可随时查看出菜进度'
       return await refresh()
     } catch (err) {
       error.value = errorText(err)
@@ -223,7 +237,7 @@ export const useTableStore = defineStore('table', () => {
     }
   }
 
-  async function requestService(kind: 'WATER' | 'CHOPSTICKS' | 'HIGH_CHAIR' | 'REMIND_DISH' | 'CHECKOUT', orderItemId?: number) {
+  async function requestService(kind: 'WATER' | 'SERVING_CHOPSTICKS' | 'CHILD_CHAIR' | 'REMIND_DISH' | 'CHECKOUT', orderItemId?: number) {
     if (!token.value) return null
     const res = await api<{ id: number; status: string }>('/guest/services', {
       method: 'POST',
